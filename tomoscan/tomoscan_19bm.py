@@ -101,17 +101,22 @@ ORCA_FIRE_READOUT_MARGIN = 1.10
 ORCA_FIRE_MODELS = ('C16240-20UP', 'ORCA Fire')
 
 # ---------------------------------------------------------------------------
-# /measurement metadata written into the raw file after a scan.
+# The areaDetector XMLs, read by _metadata_plan().
 #
-# The ORCA IOC declares NDAttributesFile and NDAttributesMacros but NOTHING in
-# the detectors package reads them -- there is no XML parsing anywhere in it --
-# so those PVs are inert and no /measurement group is ever written.  For the
-# Vieworks, areaDetector does this work; for the ORCA tomoscan has to, which is
-# what add_measurement_metadata() below is for.
+# Both cameras now write /measurement natively: the HDF5 plugin parses
+# TomoScanDetectorAttributes.xml and routes frames with TomoScanLayout.xml.
+# Both IOCs reach the same two masters through symlinks in their iocBoot
+# directories, so the cameras produce identical structure and stay in step
+# whenever the XML changes.
 #
-# Both XML files are the ones the Vieworks IOC already uses (they are symlinked
-# into its iocBoot directory), so the two cameras produce the same structure and
-# stay in step whenever the XML changes.
+# These paths remain because add_measurement_metadata() parses the same files
+# to build its plan.  It is no longer called -- see its docstring -- but is
+# kept as the fallback if the symlinks ever go missing.
+#
+# History: the caproto ORCA IOC declared NDAttributesFile and NDAttributesMacros
+# but nothing in that package parsed them, so its files carried no metadata at
+# all.  That is what add_measurement_metadata() was written for, and it is the
+# behaviour tagged orca-caproto.
 METADATA_ATTRIBUTES_XML = ('/home/beams/FACTUSER/conda/dxfile-decarlof/doc/demo/'
                            'areadetector/19-BM/TomoScanDetectorAttributes.xml')
 METADATA_LAYOUT_XML = ('/home/beams/FACTUSER/conda/dxfile-decarlof/doc/demo/'
@@ -232,6 +237,15 @@ class TomoScan19BM(TomoScanPSO):
         # Cross-check only, never the source of the timing.  See
         # compute_frame_time().
         self.control_pvs['CamLineRate']         = PV(camera_prefix + 'GC_AcqLineRate_RBV')
+
+        # ADHamamatsuDCAM puts the real trigger control on its own record.
+        # HamaTriggerSource maps to DCAM_IDPROP_TRIGGERSOURCE in
+        # hamamatsu.cpp:764.  The ADCore TriggerMode record exists on this
+        # driver but ADTriggerMode is never read anywhere in it, so writing
+        # TriggerMode is inert -- it does not reach the camera.
+        self.control_pvs['CamHamaTriggerSource']    = PV(camera_prefix + 'HamaTriggerSource')
+        self.control_pvs['CamHamaTriggerSourceRBV'] = PV(camera_prefix + 'HamaTriggerSource_RBV')
+
         self.epics_pvs = {**self.config_pvs, **self.control_pvs}
 
         # Undo TomoScanPSO.__init__(), which sets UniqueIdMode to Camera.
@@ -513,31 +527,47 @@ class TomoScan19BM(TomoScanPSO):
             self.wait_pv(self.epics_pvs['CamTriggerMode'], 1)
 
     def set_trigger_mode_orca_fire(self, trigger_mode, num_images):
-        self.epics_pvs['CamAcquire'].put('Done') ###
-        self.wait_pv(self.epics_pvs['CamAcquire'], 0) ###
-        
+        """Sets the trigger mode for the Hamamatsu ORCA Fire (ADHamamatsuDCAM).
+
+        The hardware control is ``HamaTriggerSource`` -- Internal, External or
+        Software -- which the driver maps to ``DCAM_IDPROP_TRIGGERSOURCE``.
+
+        It is **not** ``TriggerMode``.  That ADCore record exists on this
+        driver, but ``ADTriggerMode`` is never read in ``hamamatsu.cpp``, so
+        writing it does nothing to the camera.  It also carries only
+        Internal/External, with no Off/On, so the GenICam wording this method
+        used against the caproto IOC failed outright with
+        ``ValueError: invalid literal for int() with base 0: b'Off'`` --
+        pyepics could not match 'Off' to an enum choice and fell back to int().
+
+        Trigger shaping stays where the IOC holds it and is not written here:
+        ``HamaTriggerMode`` = Normal (one frame per pulse),
+        ``HamaTriggerActive`` = Edge, and ``HamaTriggerPolarity``, which is
+        settable on the detector screen if the PSO edge sense ever changes.
+        """
+        self.epics_pvs['CamAcquire'].put('Done')
+        self.wait_pv(self.epics_pvs['CamAcquire'], 0)
+
         log.info('set trigger mode: %s', trigger_mode)
         if trigger_mode == 'FreeRun':
             self.epics_pvs['CamImageMode'].put('Continuous', wait=True)
-            self.epics_pvs['CamTriggerMode'].put('Off', wait=True)
-            self.wait_pv(self.epics_pvs['CamTriggerMode'], 0)
-            # self.epics_pvs['CamAcquire'].put('Acquire')
+            self.epics_pvs['CamHamaTriggerSource'].put('Internal', wait=True)
+            self.wait_pv(self.epics_pvs['CamHamaTriggerSourceRBV'], 0)
         elif trigger_mode == 'Internal':
-            self.epics_pvs['CamTriggerMode'].put('Off', wait=True)
-            self.wait_pv(self.epics_pvs['CamTriggerMode'], 0)
-            self.epics_pvs['CamImageMode'].put('Multiple')            
+            self.epics_pvs['CamHamaTriggerSource'].put('Internal', wait=True)
+            self.wait_pv(self.epics_pvs['CamHamaTriggerSourceRBV'], 0)
+            self.epics_pvs['CamImageMode'].put('Multiple')
             self.epics_pvs['CamNumImages'].put(num_images, wait=True)
-        else: # set camera to external triggering
-            self.epics_pvs['CamTriggerMode'].put('Off', wait=True)
-            if 'CamTriggerSource' in self.epics_pvs:
-                self.epics_pvs['CamTriggerSource'].put('External', wait=True)
-            self.epics_pvs['CamImageMode'].put('Multiple')            
-
+        else:  # PSOExternal
+            # Drop to Internal first: the scan may have aborted with the camera
+            # armed, and the frame count and image mode are safer to set while
+            # it is not waiting on a trigger.
+            self.epics_pvs['CamHamaTriggerSource'].put('Internal', wait=True)
+            self.epics_pvs['CamImageMode'].put('Multiple')
             self.epics_pvs['CamNumImages'].put(self.num_angles, wait=True)
-            self.epics_pvs['CamTriggerMode'].put('On', wait=True)
-            self.wait_pv(self.epics_pvs['CamTriggerMode'], 1)
-	    
-    
+            self.epics_pvs['CamHamaTriggerSource'].put('External', wait=True)
+            self.wait_pv(self.epics_pvs['CamHamaTriggerSourceRBV'], 1)
+
     def compute_frame_time(self):
         """Computes the time to collect and read out an image from the camera.
 
@@ -827,13 +857,34 @@ class TomoScan19BM(TomoScanPSO):
         is done and we return normally; if it is short, the arm never landed
         and raising CameraTimeoutError is the correct abort.
 
-        Projections (``TriggerMode == On``) get the longer 10 s window because
-        the Vieworks has been seen to take noticeably longer to arm into
-        external-trigger mode than internal.  Dark/flat (Internal) get 3 s,
-        which is still ~6x the sleep in collect_static_frames.
+        Projections get the longer 10 s window because the Vieworks has been
+        seen to take noticeably longer to arm into external-trigger mode than
+        internal.  Dark/flat get 3 s, which is still ~6x the sleep in
+        collect_static_frames.
+
+        The two cameras report "externally triggered" on different records,
+        so the test has to be per camera.  The Vieworks is GenICam and uses
+        cam1:TriggerMode = Off/On.  The ORCA has three trigger records and
+        only one of them matters:
+
+          cam1:TriggerMode        Internal/External -- INERT, the Hamamatsu
+                                  driver never reads ADTriggerMode
+          cam1:HamaTriggerMode    Normal/Start -- DCAM trigger mode
+          cam1:HamaTriggerSource  Internal/External/Software -- the real one
+
+        Testing cam1:TriggerMode == 'On' therefore can never be true on the
+        ORCA, and projections silently got the 3 s window instead of 10 s.
+        Never observed to bite -- 47 scans armed well inside 3 s -- but it
+        defeated the intent, and the symptom would have been a puzzling
+        'camera did not arm' abort.
         """
-        arm_timeout = 10.0 if self.epics_pvs['CamTriggerMode'].get(
-            as_string=True) == 'On' else 3.0
+        if self.epics_pvs['CamModel'].get(as_string=True) in ORCA_FIRE_MODELS:
+            externally_triggered = self.epics_pvs['CamHamaTriggerSourceRBV'].get(
+                as_string=True) == 'External'
+        else:
+            externally_triggered = self.epics_pvs['CamTriggerMode'].get(
+                as_string=True) == 'On'
+        arm_timeout = 10.0 if externally_triggered else 3.0
         arm_start = time.time()
         while self.epics_pvs['CamAcquireBusy'].value == 0:
             if not self.scan_is_running:
@@ -853,7 +904,102 @@ class TomoScan19BM(TomoScanPSO):
                           arm_timeout, num_captured, num_images)
                 raise CameraTimeoutError()
             time.sleep(0.05)
-        super().wait_camera_done(timeout)
+        # Replace super().wait_camera_done(timeout) with an inlined
+        # version that adds a stall watchdog. The base class waits for
+        # CamAcquireBusy to drop to 0, giving up only at the full
+        # ``collection_time + 90s`` budget; if the camera-to-server
+        # frame flow wedges mid-scan (DMA ring overrun, writer back-
+        # pressure, GPFS stall) the loop just sits polling for the
+        # full budget with no actual acquisition happening. The
+        # watchdog declares a timeout as soon as CamNumImagesCounter
+        # has not advanced for stall_timeout seconds, catching wedged
+        # scans in ~2 s instead of 10+ min.
+        #
+        # Threshold: 50 x frame_time. The detector server publishes
+        # CamNumImagesCounter_RBV every frame currently (that may
+        # change to every N frames if coalescing is re-introduced),
+        # so at 29 Hz that is one update per ~35 ms. 50 x frame_time
+        # (~1.9 s at 29 Hz) gives generous publish-jitter headroom
+        # while still being >> 100x faster than the base class's
+        # budget.
+        try:
+            frame_time = float(self.compute_frame_time())
+        except Exception:
+            frame_time = 0.1
+        stall_timeout = 50.0 * frame_time
+        start_time = time.time()
+        last_counter = self.epics_pvs['CamNumImagesCounter'].value
+        last_progress_time = time.time()
+        while True:
+            if self.epics_pvs['CamAcquireBusy'].value == 0:
+                return
+            if not self.scan_is_running:
+                raise ScanAbortError
+            time.sleep(0.2)
+            elapsed_time = self.update_status(start_time)
+            counter = self.epics_pvs['CamNumImagesCounter'].value
+            if counter is not None and counter != last_counter:
+                last_counter = counter
+                last_progress_time = time.time()
+            elif time.time() - last_progress_time > stall_timeout:
+                num_images = self.epics_pvs['CamNumImages'].value
+                log.error('camera stalled: NumImagesCounter stuck at '
+                          '%s/%s for %.1f s (>%.0f x frame_time=%.3fs)',
+                          counter, num_images,
+                          time.time() - last_progress_time,
+                          50.0, frame_time)
+                raise CameraTimeoutError()
+            if timeout > 0 and elapsed_time >= timeout:
+                raise CameraTimeoutError()
+
+    def _restore_rotation_max_speed(self):
+        """Synchronously put the rotation stage speed back to max.
+
+        Why this exists: ``tomoscan_pso.end_scan`` puts RotationSpeed to
+        ``max_rotation_speed`` async (no ``wait=True``) and then
+        immediately does more work (save_configuration, move_sample_in,
+        super().end_scan()). When a stacked-scan driver fires the next
+        ``StartScan`` right after that returns, the next scan's
+        ``program_PSO`` moves the rotation from near 360deg back to
+        near 0deg via ``put(Rotation, rotation_start_new, wait=True,
+        timeout=600)`` at ``tomoscan_pso.py:218``. If the async
+        RotationSpeed put from the previous scan had not landed yet,
+        that move runs at the fly-scan speed (``motor_speed =
+        rotation_step / frame_time`` ~= 0.16 deg/s for 25 ms
+        exposure, 0.006 deg step) instead of max_rotation_speed
+        (30 deg/s). A 360deg rewind at 0.16 deg/s takes 2250 s --
+        far longer than tomoscan's 600 s timeout -- so the next
+        scan aborts with "Rotation stage did not reach the scan
+        start position". This bit L5_r2 and L5_r3 seg 1 on
+        2026-11-19, discarding each one's 0-178deg sweep. Making the
+        speed restore synchronous closes that race.
+
+        max_rotation_speed is cached on ``self`` at ``begin_scan()`` time
+        from ``RotationMaxSpeed.VMAX``; if it has not been populated yet
+        (scan never started this session) there is nothing to restore,
+        so this is a no-op.
+        """
+        mrs = getattr(self, 'max_rotation_speed', None)
+        if mrs is None:
+            return
+        try:
+            self.epics_pvs['RotationSpeed'].put(mrs, wait=True, timeout=5.0)
+        except Exception as exc:
+            log.warning('Could not restore RotationSpeed to max (%s): %s',
+                        mrs, exc)
+
+    def _end_scan_after_failure(self):
+        """19BM last-resort teardown: restore rotation max speed too.
+
+        The base-class ``_end_scan_after_failure`` touches ScanStatus,
+        StartScan, and scan_is_running, but NOT RotationSpeed. A scan
+        that aborted or timed out, and whose end_scan() itself then
+        raised (e.g. HDF5 close failure during a GPFS stall), leaves
+        the stage parked at the slow fly-scan speed. The next scan's
+        rewind is then slow for the same reason the race above is.
+        """
+        self._restore_rotation_max_speed()
+        super()._end_scan_after_failure()
 
     def queue_pv(self, name):
         """Returns the file plugin queue PV ``name``, creating it if necessary.
@@ -900,7 +1046,7 @@ class TomoScan19BM(TomoScanPSO):
         self.control_pvs[name] = pv
         return pv
 
-    def flush_file_plugin(self, stall_timeout=60.0, idle_stall_timeout=10.0,
+    def flush_file_plugin(self, stall_timeout=10.0, idle_stall_timeout=3.0,
                           poll_interval=0.5, report_interval=5.0,
                           settle_time=1.0):
         """Waits for the HDF5 file plugin to write out everything it has queued.
@@ -1074,6 +1220,18 @@ class TomoScan19BM(TomoScanPSO):
         """
         log.info('end scan')
 
+        # Restore the rotation speed before the drain, not just after, so
+        # the stage is never left at fly-scan speed (~0.16 deg/s) while
+        # the file is being closed.
+        #
+        # The drain itself is short: FileWriteMode is Stream, so frames go
+        # to disk as they arrive and only the plugin queue can still be
+        # outstanding -- QueueSize 20, i.e. 400 MB at worst, and usually
+        # already empty ('file plugin already finished').  Measured ~1 s
+        # for flush + close + add_theta on a 3.5 GB file; it scales with
+        # queue depth and the HDF5 close, not with file size.
+        self._restore_rotation_max_speed()
+
         # Make sure the plugin has written every frame it was handed before the
         # file is closed, then close it.  flush_file_plugin() is defined on this
         # class and already handles the drain -- Capture=Done here is a no-op in
@@ -1089,13 +1247,25 @@ class TomoScan19BM(TomoScanPSO):
         # Write the theta dataset to the raw file
         self.add_theta()
 
-        # Write /measurement.  The ORCA IOC ignores NDAttributesFile, so
-        # without this its files carry no metadata at all.
-        self.add_measurement_metadata()
+        # /measurement is NOT written here any more.  Since the ORCA moved to
+        # areaDetector (2026-11-24) the HDF5 plugin writes it natively from
+        # TomoScanDetectorAttributes.xml, exactly as it always has for the
+        # Vieworks.  Verified 2026-11-30: 90 datasets present in the file and
+        # add_measurement_metadata() reported 'wrote 0, skipped 0' because
+        # every path it would have created already existed.
+        #
+        # Calling it anyway cost ~6 s per scan -- it built ~106 Channel
+        # Access channels and ran an unconditional 5 s settle before finding
+        # nothing to do.  The method is kept below as a fallback; see its
+        # docstring for when to call it again.
 
         # Let TomoScanPSO.end_scan() save the .config, restore FreeRun, reset
-        # the rotation speed and move the sample back in.
-        super().end_scan()
+        # the rotation speed and move the sample back in.  The finally
+        # guarantees the synchronous restore even if that raises.
+        try:
+            super().end_scan()
+        finally:
+            self._restore_rotation_max_speed()
 
 
     def _metadata_plan(self):
@@ -1176,9 +1346,24 @@ class TomoScan19BM(TomoScanPSO):
     def add_measurement_metadata(self):
         """Write ``/measurement`` into the raw file from the areaDetector XMLs.
 
-        areaDetector does this for the Vieworks through NDAttributes; the ORCA
-        IOC accepts NDAttributesFile and ignores it, so without this the file
-        has no metadata at all -- only /exchange and /defaults.
+        **Not called any more.**  Written for the caproto ORCA IOC, which
+        accepted ``NDAttributesFile`` and ignored it, leaving its files with
+        no metadata at all.  ``ADHamamatsuDCAM`` honours the attributes XML,
+        so ``end_scan()`` no longer calls this.
+
+        Kept because it is the only thing that would cover for a missing
+        attributes XML.  Those files reach the IOC through symlinks in
+        ``iocBoot/ioc19bmOrca/`` that factuser cannot recreate.  If
+        ``cam1:NDAttributesStatus`` ever reads *File not found*, restoring
+        the call here writes ``/measurement`` from EPICS directly while the
+        links are sorted out.
+
+        Safe to call redundantly: every dataset is guarded by
+        ``if path in f: continue``.  It costs ~6 s, mostly an unconditional
+        5 s settle after opening ~106 Channel Access channels at once --
+        creating them one at a time starves the CA search queue and silently
+        loses about a third of the datasets (measured 2026-11-18: 76 of 106
+        sequential vs 96 batched).
 
         PVs that do not resolve are skipped and listed once, not written as NaN.
         """
