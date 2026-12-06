@@ -69,9 +69,37 @@ pattern
 # suffix follows 2-BM-B.
 #
 # BEAM_READY mirrors 2-BM-B, which uses S02BM-PSS:FES:FEEPSPermitM.
+#
+# --- camera switch ---------------------------------------------------------
+#
+# 19-BM carries two cameras, each on its own Optique Peter, side by side on
+# Optics X (19bmSoft:m24).  Changing camera is one motor move plus a change of
+# areaDetector prefix, which the tomoscan python server does when CameraSelect
+# changes -- no server restart, no IOC start or stop.  Both camera IOCs run
+# all the time; factdetector has the memory and separate frame grabbers for
+# both, so there is nothing to shut down.
+#
+# CAMERA_POS_0 and CAMERA_POS_1 are Optics X dial positions in mm.  Camera 0
+# is the ORCA, camera 1 the Vieworks, matching the CameraSelected record the
+# mct_main.adl panel outlines key off (calc="A==0" / "A==1").
+#
+# Both are set to -100.64 for now, the Vieworks position measured 2026-12-06,
+# because the ORCA position has not been found yet.  Equal presets make the
+# switch a no-op on the motor, so it can be exercised safely before anyone
+# knows where the ORCA sits.  MEASURE THE ORCA POSITION AND SET CAMERA_POS_0
+# BEFORE RELYING ON THE BUTTON -- and set it with caput, not here: these
+# records are autosaved, so after the first boot the .sav value wins and
+# editing this file does nothing.
+#
+#   caput 19bm:TomoScan:CameraPos0 <mm>
+#
+# CAMERA_SELECT is the only one of the group autosave does not own, so its
+# value here does apply at every boot.  It is a request record and the server
+# overwrites it from the camera it actually connected to within a second of
+# starting, so the value matters only in the window before that.
 file "$(TOP)/db/tomoScan_19BM.template"
 {
 pattern
-{  P,       R,             BEAM_READY,        READY_VALUE,          SHUTTER_STATUS,           LINE}
-{19bm:, TomoScan:, S19BM-PSS:FES:FEEPSPermitM,      1,      S19BM-PSS:FES:BeamBlockingM.VAL, Line0}
+{  P,       R,             BEAM_READY,        READY_VALUE,          SHUTTER_STATUS,           LINE,  CAMERA_MOTOR, CAMERA_SELECT, CAMERA_POS_0, CAMERA_POS_1,  CAMERA_0,      CAMERA_1,       FILE_PLUGIN_0,      FILE_PLUGIN_1}
+{19bm:, TomoScan:, S19BM-PSS:FES:FEEPSPermitM,      1,      S19BM-PSS:FES:BeamBlockingM.VAL, Line0, 19bmSoft:m24,       1,          -100.64,      -100.64,    19bmOrca:, 19bmVieworks:, 19bmOrca:HDF1:, 19bmVieworks:HDF1:}
 }

@@ -8,6 +8,7 @@
 import os
 import sys
 import time
+import threading
 import traceback
 import uuid
 
@@ -23,6 +24,11 @@ from tomoscan.tomoscan_pso import TomoScanPSO
 from tomoscan import log
 
 EPSILON = .001
+
+# Seconds allowed for the Optics X move that changes camera.  The whole travel
+# is about 107 mm at VELO = 2.5 mm/s, so a full-length move takes under a
+# minute; this is a stuck-stage timeout, not a motion estimate.
+MOTOR_TIMEOUT = 300
 
 # Sensor readout time in seconds for the Vieworks VP-61MX.
 #
@@ -211,11 +217,45 @@ class TomoScan19BM(TomoScanPSO):
         self.control_pvs['RotationLLM']  = PV(rotation_pv_name + '.LLM')
         self.control_pvs['RotationLVIO'] = PV(rotation_pv_name + '.LVIO')
 
+        # The "19bm:TomoScan:" prefix.  Nothing hands a derived class the
+        # macros it was constructed with, and read_pv_file() keeps only the
+        # expanded names, so it is recovered from a config PV that is always
+        # there.  Needed for the records this class drives directly rather
+        # than through epics_pvs -- CameraSelect and CameraSelected.
+        self.tomoscan_prefix = self.config_pvs['ExposureTime'].pvname[:-len('ExposureTime')]
+
         # Read by flush_file_plugin().  Only 32-ID-C's wait_camera_done()
         # override ever sets it True, and that override is not carried over, so
         # here it stays False and the flush always uses its conservative settle.
         self.triggers_exhausted = False
 
+        # Everything that depends on WHICH camera is selected is in
+        # setup_camera(), because switch_camera() has to redo all of it when
+        # the camera changes.  A second copy would drift: that is exactly what
+        # tomoscan_2bm.py's 160-line reinit_camera() is, and it has already
+        # drifted from its own __init__.
+        self.setup_camera()
+
+        # Camera switch.  CameraSelect is created here rather than listed in
+        # tomoScan_19BM_settings.req, for the reason set out in that file: an
+        # entry there is restored by autosave at every IOC boot, and the
+        # restore write would fire this callback -- moving Optics X because
+        # the IOC rebooted.
+        self.control_pvs['CameraSelect'] = PV(self.tomoscan_prefix + 'CameraSelect')
+        self.epics_pvs = {**self.config_pvs, **self.control_pvs}
+        self.control_pvs['CameraSelect'].add_callback(self.pv_callback_19bm)
+
+        log.setup_custom_logger("./tomoscan.log")
+
+    def setup_camera(self):
+        """Creates and initialises everything that depends on which camera is selected.
+
+        Called from ``__init__()``, and again from ``switch_camera()`` after a
+        switch has repointed the camera and file-plugin PVs at the other IOC.
+        Keeping it in one place is the point: the alternative, a separate
+        re-init routine holding a second copy of the same settings, is what
+        2-BM does and the two copies there no longer agree.
+        """
         # GenICam camera records the base class only creates for Point Grey,
         # FLIR, Adimec and Mikrotron cameras.  CamManufacturer reads "VIEWORKS",
         # which matches none of those tests, so set_trigger_mode_vieworks()
@@ -271,42 +311,19 @@ class TomoScan19BM(TomoScanPSO):
         # counter resetting at each startCapture is harmless: darks, flats
         # and projections are separate acquisitions and add_theta() filters
         # by HDF5FrameLocation before subtracting proj_ids[0].
-        self.epics_pvs['CamUniqueIdMode'].put('Driver', wait=True)
+        #
+        # Guarded because the record is Vieworks-only: ADHamamatsuDCAM does
+        # not create UniqueIdMode (checked on the live IOC, 2026-12-06), so
+        # on the ORCA this PV never connects.  Without the guard every
+        # camera switch and every server start pays a blocking put against a
+        # channel that is not there.
+        if self.epics_pvs['CamUniqueIdMode'].wait_for_connection(timeout=2):
+            self.epics_pvs['CamUniqueIdMode'].put('Driver', wait=True)
+        else:
+            log.warning('%s does not exist on this camera; UniqueIdMode not set',
+                        self.epics_pvs['CamUniqueIdMode'].pvname)
 
-        # Tell the control screen which camera panel is live.
-        #
-        # mct_main.adl draws two camera panels side by side, ORCA on $(AD0)
-        # and Vieworks on $(AD1), and outlines the selected one in green via
-        # a dynamic attribute on this record -- calc="A==0" and "A==1".  MEDM
-        # reads a visibility channel as a number, and CameraPVPrefix is a
-        # 256-element char waveform that refuses a DBR_DOUBLE read, so the
-        # screen cannot key off the prefix string directly.  Hence a small
-        # numeric record.
-        #
-        # Driven from CamModel rather than CameraPVPrefix on purpose: the
-        # model is what this server actually connected to, so a prefix naming
-        # a dead IOC leaves the value at Unknown and neither box lights,
-        # instead of claiming a camera that is not there.
-        #
-        # Deliberately NOT in tomoScan_19BM_settings.req.  That file is both
-        # the autosave request list and the server's PV list, so adding it
-        # there would have autosave restore a stale value at boot -- the same
-        # trap that kept UniqueIdMode wrong for weeks.  This is derived state
-        # and is rewritten on every server start, so the PV is made here.
-        try:
-            camera_model = self.epics_pvs['CamModel'].get(as_string=True)
-            if camera_model in ORCA_FIRE_MODELS:
-                selected = 0
-            elif camera_model == VIEWORKS_MODEL:
-                selected = 1
-            else:
-                selected = 2          # Unknown
-            tc_prefix = self.epics_pvs['ExposureTime'].pvname[:-len('ExposureTime')]
-            PV(tc_prefix + 'CameraSelected').put(selected, wait=True, timeout=5)
-            log.info('CameraSelected = %d (%s)', selected, camera_model)
-        except Exception:
-            log.warning('could not set CameraSelected; the screen will show '
-                        'neither camera as selected')
+        self.set_camera_selected()
 
         # Enable auto-increment on file writer
         self.epics_pvs['FPAutoIncrement'].put('Yes')
@@ -341,7 +358,248 @@ class TomoScan19BM(TomoScanPSO):
         self.epics_pvs['CamNDAttributesFile'].put('TomoScanDetectorAttributes.xml', wait=True)
         self.epics_pvs['FPXMLFileName'].put('TomoScanLayout.xml', wait=True)
 
-        log.setup_custom_logger("./tomoscan.log")
+        # Settings the base class applies once, in its own __init__.  Repeated
+        # here because a switch repoints these names at the other IOC's
+        # plugin, which has never been configured by this server.
+        self.control_pvs['CamWaitForPlugins'].put('Yes')
+        self.control_pvs['FPFilePath'].put(self.config_pvs['FilePath'].get(as_string=True))
+        self.control_pvs['FPFileName'].put(self.config_pvs['FileName'].get(as_string=True))
+        self.control_pvs['FPAutoSave'].put('No')
+        self.control_pvs['FPFileWriteMode'].put('Stream')
+        self.control_pvs['FPEnableCallbacks'].put('Enable')
+
+    def set_camera_selected(self):
+        """Publishes which camera this server is actually talking to.
+        """
+        # Tell the control screen which camera panel is live.
+        #
+        # mct_main.adl draws two camera panels side by side, ORCA on $(AD0)
+        # and Vieworks on $(AD1), and outlines the selected one in green via
+        # a dynamic attribute on this record -- calc="A==0" and "A==1".  MEDM
+        # reads a visibility channel as a number, and CameraPVPrefix is a
+        # 256-element char waveform that refuses a DBR_DOUBLE read, so the
+        # screen cannot key off the prefix string directly.  Hence a small
+        # numeric record.
+        #
+        # Driven from CamModel rather than CameraPVPrefix on purpose: the
+        # model is what this server actually connected to, so a prefix naming
+        # a dead IOC leaves the value at Unknown and neither box lights,
+        # instead of claiming a camera that is not there.
+        #
+        # Deliberately NOT in tomoScan_19BM_settings.req.  That file is both
+        # the autosave request list and the server's PV list, so adding it
+        # there would have autosave restore a stale value at boot -- the same
+        # trap that kept UniqueIdMode wrong for weeks.  This is derived state
+        # and is rewritten on every server start, so the PV is made here.
+        try:
+            camera_model = self.epics_pvs['CamModel'].get(as_string=True)
+            if camera_model in ORCA_FIRE_MODELS:
+                selected = 0
+            elif camera_model == VIEWORKS_MODEL:
+                selected = 1
+            else:
+                selected = 2          # Unknown
+            PV(self.tomoscan_prefix + 'CameraSelected').put(selected, wait=True, timeout=5)
+            # Keep the request record in step with the readback, so the menu
+            # shows the camera that is connected rather than whatever was last
+            # asked for.  Safe once the callback is attached: switch_camera()
+            # returns without moving anything when the prefixes already match.
+            if selected in (0, 1):
+                select_pv = PV(self.tomoscan_prefix + 'CameraSelect')
+                current = select_pv.get()
+                # Only when it differs.  A put that does not change an mbbo
+                # posts no value monitor, so this would not loop anyway, but
+                # the write is what switch_camera() watches and a guard here
+                # is cheaper than reasoning about it.
+                if current is None or int(current) != selected:
+                    select_pv.put(selected, wait=True, timeout=5)
+            log.info('CameraSelected = %d (%s)', selected, camera_model)
+        except Exception:
+            log.warning('could not set CameraSelected; the screen will show '
+                        'neither camera as selected')
+
+
+    def pv_callback_19bm(self, pvname=None, value=None, char_value=None, **kw):
+        """Dispatches a camera switch when CameraSelect is written.
+
+        pyEpics runs this on its callback thread, which must not block: the
+        switch moves a motor and rebuilds some seventy PV objects, so it goes
+        on a thread of its own.
+        """
+        log.debug('pv_callback_19bm pvName=%s, value=%s, char_value=%s',
+                  pvname, value, char_value)
+        if pvname.endswith('CameraSelect'):
+            thread = threading.Thread(target=self.switch_camera, args=())
+            thread.start()
+
+    def switch_camera(self):
+        """Moves Optics X to the selected camera and repoints tomoscan at it.
+
+        19-BM has two cameras, each with its own Optique Peter, sitting side by
+        side on Optics X.  Changing camera is one motor move plus a change of
+        areaDetector prefix -- there is no multi-motor choreography to
+        coordinate, so unlike 2-BM there is no mctOptics IOC and this is the
+        whole of it.
+
+        No server restart is needed, which is the reason this exists.
+        ``read_pv_file()`` resolves CameraPVPrefix once, at startup, and binds
+        every camera PV to it there and then, so editing the prefix by hand
+        does nothing until the python server is restarted.  Here the PV objects
+        are rebuilt in place instead.
+
+        Nothing else moves.  The focus and camera-rotation adjustments belong
+        to each optical system separately and stay where they were left.
+
+        Optics X is moved only when the camera really changes.  Re-selecting
+        the camera that is already in use is a no-op, so a position set by hand
+        for fine alignment survives a server restart, or a redundant write to
+        CameraSelect, instead of being pulled back to the preset.  To return to
+        the preset, write the motor directly.
+        """
+        if self.scan_is_running:
+            log.error('a scan is running; not switching camera')
+            self.set_camera_selected()
+            return
+
+        try:
+            select = self.epics_pvs['CameraSelect'].get()
+            if select is None:
+                log.error('CameraSelect is not connected; not switching camera')
+                return
+            select = int(select)
+            if select not in (0, 1):
+                log.error('CameraSelect = %s is not a camera; not switching', select)
+                return
+
+            new_camera = self.epics_pvs['Camera%dPVPrefix' % select].get(as_string=True)
+            new_plugin = self.epics_pvs['FilePlugin%dPVPrefix' % select].get(as_string=True)
+            position   = self.epics_pvs['CameraPos%d' % select].get()
+            if not new_camera or not new_plugin or position is None:
+                log.error('camera %d is not configured: prefix=%r plugin=%r position=%r',
+                          select, new_camera, new_plugin, position)
+                return
+
+            old_camera = self.pv_prefixes['Camera']
+            old_plugin = self.pv_prefixes['FilePlugin']
+
+            if new_camera == old_camera and new_plugin == old_plugin:
+                log.info('camera %d (%s) is already selected; Optics X not moved',
+                         select, new_camera)
+                self.set_camera_selected()
+                return
+
+            log.info('switching to camera %d: %s, file plugin %s, Optics X to %.4f',
+                     select, new_camera, new_plugin, position)
+
+            # 3 is "Moving" on CameraSelected.  mct_main.adl outlines the
+            # selected camera's panel on A==0 and A==1, so while this is set
+            # neither panel is outlined and the screen shows the switch in
+            # progress rather than claiming a camera that is still moving.
+            PV(self.tomoscan_prefix + 'CameraSelected').put(3, wait=True, timeout=5)
+
+            motor = self.control_pvs.get('CameraMotor')
+            if motor is None or not motor.connected:
+                name = self.epics_pvs['CameraMotorPVName'].get(as_string=True)
+                log.error('the camera motor (%s) is not connected; '
+                          'not switching camera', name)
+                self.set_camera_selected()
+                return
+
+            # Put-completion on a motor .VAL returns when the move finishes;
+            # the DMOV poll afterwards is belt and braces for the case where
+            # the record completes the put without having settled.
+            dmov = PV(motor.pvname + '.DMOV')
+            rbv  = PV(motor.pvname + '.RBV')
+            motor.put(position, wait=True, timeout=MOTOR_TIMEOUT)
+            self.wait_pv(dmov, 1, timeout=MOTOR_TIMEOUT)
+
+            # Verify the stage actually arrived before believing the new
+            # camera is in the beam.  A move stopped by a limit, or by someone
+            # hitting Stop, would otherwise leave tomoscan talking to a camera
+            # that is not looking at the sample.  The prefixes are left alone
+            # in that case: pointing at the camera that is still in place is
+            # the lesser wrong, and the mismatch between CameraSelect and
+            # CameraSelected makes it visible on the screen.
+            arrived = rbv.get()
+            deadband = PV(motor.pvname + '.RDBD').get() or 0.0
+            if arrived is None or abs(arrived - position) > max(deadband, 0.001):
+                log.error('Optics X did not reach %.4f (stopped at %s); '
+                          'camera NOT switched', position, arrived)
+                self.set_camera_selected()
+                return
+            log.info('Optics X at %.4f', arrived)
+
+            # Rebuild every camera and file-plugin PV against the new prefix.
+            count = self.repoint_pvs({old_plugin: new_plugin,
+                                      old_camera: new_camera})
+
+            self.pv_prefixes['Camera']     = new_camera
+            self.pv_prefixes['FilePlugin'] = new_plugin
+            self.config_pvs['CameraPVPrefix'].put(new_camera, wait=True)
+            self.config_pvs['FilePluginPVPrefix'].put(new_plugin, wait=True)
+
+            self.epics_pvs = {**self.config_pvs, **self.control_pvs}
+            time.sleep(1)
+
+            # The base class puts a callback on two file-plugin PVs (see
+            # "Configure callbacks on a few PVs" in tomoscan.py).  Those two
+            # objects have just been replaced, and a new PV carries no
+            # callbacks, so without this a bad file path or a write error on
+            # the new camera would never be reported.
+            for key in ('FPFilePathExists', 'FPWriteStatus'):
+                self.epics_pvs[key].add_callback(self.pv_callback)
+
+            self.setup_camera()
+            self.copy_file_path_exists()
+            self.check_pvs_connected()
+            log.info('camera switch complete: %d PVs repointed to %s',
+                     count, new_camera)
+        except Exception:
+            log.error('camera switch failed')
+            log.error(traceback.format_exc())
+            self.set_camera_selected()
+
+    def repoint_pvs(self, mapping):
+        """Rebuilds every control PV whose name starts with one of the old prefixes.
+
+        Returns the number of PVs rebuilt.
+
+        tomoscan_2bm.py does this by writing out a second full copy of every
+        camera and file-plugin PV definition -- 160 lines that have to be kept
+        in step with ``__init__`` by hand.  Deriving the new names from the old
+        ``pvname`` strings instead cannot drift: whatever ``__init__`` created
+        moves with it, including the records only 19-BM makes
+        (HamaTriggerSource, SizeY_RBV, GC_AcqLineRate_RBV) and anything
+        ``queue_pv()`` added later.
+
+        PVs with no counterpart on the new camera simply stay disconnected,
+        exactly as they already do -- HamaTriggerSource is dead while the
+        Vieworks is in, and GC_AcqLineRate_RBV while the ORCA is.
+
+        Parameters
+        ----------
+        mapping : dict
+            {old prefix: new prefix}.
+        """
+        # Longest prefix first.  The file-plugin prefix begins with the camera
+        # prefix (19bmVieworks:HDF1: against 19bmVieworks:), so testing the
+        # camera prefix first would rewrite the plugin PVs using the camera
+        # substitution.  That gives the right answer only for as long as both
+        # cameras name their plugin the same way.
+        pairs = sorted(((old, new) for old, new in mapping.items()
+                        if old and new and old != new),
+                       key=lambda item: -len(item[0]))
+        count = 0
+        for key, pv in list(self.control_pvs.items()):
+            name = getattr(pv, 'pvname', None)
+            if not isinstance(name, str):
+                continue
+            for old, new in pairs:
+                if name.startswith(old):
+                    self.control_pvs[key] = PV(new + name[len(old):])
+                    count += 1
+                    break
+        return count
 
     def open_shutter(self):
         """Opens the front-end shutter to collect flat fields or projections.

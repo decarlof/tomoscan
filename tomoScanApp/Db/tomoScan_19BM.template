@@ -116,6 +116,11 @@ record(ao, "$(P)$(R)DetectorPixelSize")
    field(PINI, "YES")
 }
 
+# Which camera the tomoscan server is actually talking to.  A readback, not
+# a request: the server writes it from Model_RBV on every start and after
+# every camera switch, so a prefix naming a dead IOC leaves it at Unknown and
+# neither camera panel on mct_main.adl lights up.  Write CameraSelect below
+# to change camera.
 record(mbbo, "$(P)$(R)CameraSelected")
 {
    field(ZRVL, "0")
@@ -124,7 +129,91 @@ record(mbbo, "$(P)$(R)CameraSelected")
    field(ONST, "Vieworks")
    field(TWVL, "2")
    field(TWST, "Unknown")
+   field(THVL, "3")
+   field(THST, "Moving")
    field(VAL,  "2")
+   field(PINI, "YES")
+}
+
+####################
+# Camera switch
+####################
+#
+# 19-BM has two cameras, each with its own Optique Peter optical system, and
+# the two sit side by side on the Optics X stage.  Changing camera therefore
+# means one motor move plus a change of areaDetector prefix -- unlike 2-BM,
+# where a single three-lens Optique Peter needs several coordinated motors and
+# earns a dedicated mctOptics IOC.  With only one motor involved there is
+# nothing for such an IOC to coordinate, so the switch lives here, in the
+# records the tomoscan server already owns.
+#
+# The focus and camera-rotation adjustments are deliberately NOT touched.
+# The two optical systems are independent and each stays focused where it was
+# left; only Optics X moves.
+#
+# CameraSelect is the request.  The tomoscan python server watches it, moves
+# Optics X to the matching preset, repoints its camera and file-plugin PVs,
+# and then sets CameraSelected.  Nothing happens if the server is down -- this
+# record cannot move anything by itself, which is deliberate: the screen must
+# not start, stop or reconfigure IOCs.
+record(mbbo, "$(P)$(R)CameraSelect")
+{
+   field(ZRVL, "0")
+   field(ZRST, "ORCA")
+   field(ONVL, "1")
+   field(ONST, "Vieworks")
+   field(VAL,  "$(CAMERA_SELECT=1)")
+   field(PINI, "NO")
+}
+
+# The single motor that carries the two optical systems: Optics X.
+record(stringout, "$(P)$(R)CameraMotorPVName")
+{
+   field(VAL,  "$(CAMERA_MOTOR=19bmSoft:m24)")
+   field(PINI, "YES")
+}
+
+# Optics X dial position that puts each camera in the beam.
+record(ao, "$(P)$(R)CameraPos0")
+{
+   field(PREC, "3")
+   field(EGU,  "mm")
+   field(VAL,  "$(CAMERA_POS_0=-100.64)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)CameraPos1")
+{
+   field(PREC, "3")
+   field(EGU,  "mm")
+   field(VAL,  "$(CAMERA_POS_1=-100.64)")
+   field(PINI, "YES")
+}
+
+# areaDetector prefixes for each camera.  On a switch the server copies the
+# selected pair into CameraPVPrefix / FilePluginPVPrefix, which is what the
+# rest of tomoscan reads.
+record(stringout, "$(P)$(R)Camera0PVPrefix")
+{
+   field(VAL,  "$(CAMERA_0=19bmOrca:)")
+   field(PINI, "YES")
+}
+
+record(stringout, "$(P)$(R)Camera1PVPrefix")
+{
+   field(VAL,  "$(CAMERA_1=19bmVieworks:)")
+   field(PINI, "YES")
+}
+
+record(stringout, "$(P)$(R)FilePlugin0PVPrefix")
+{
+   field(VAL,  "$(FILE_PLUGIN_0=19bmOrca:HDF1:)")
+   field(PINI, "YES")
+}
+
+record(stringout, "$(P)$(R)FilePlugin1PVPrefix")
+{
+   field(VAL,  "$(FILE_PLUGIN_1=19bmVieworks:HDF1:)")
    field(PINI, "YES")
 }
 
