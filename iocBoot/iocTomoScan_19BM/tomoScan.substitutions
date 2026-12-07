@@ -97,9 +97,73 @@ pattern
 # value here does apply at every boot.  It is a request record and the server
 # overwrites it from the camera it actually connected to within a second of
 # starting, so the value matters only in the window before that.
+#
+# --- per-camera optics metadata --------------------------------------------
+#
+# The six optics records written into every data file, saved once per camera.
+# Camera 0 is the ORCA, camera 1 the Vieworks.
+#
+# Sources, so the next person can tell fact from assumption:
+#
+#   ORCA, slot 0
+#     detector pixel 4.60 um and objective 10x -- recorded consistently in
+#       every data file from 2026-09 onward.
+#     image pixel 0.46210720887245843 um -- the December calibration, read
+#       back out of Malachi_401_037.h5 and later.  An earlier calibration
+#       gave 0.45808515578515; this is the current one.
+#     tube length 200 mm -- f_tube for the Optique Peter 10x HR
+#       (f_obj = 20 mm), from Sam, 2026-12-07.  The records previously held
+#       1 mm, which was simply wrong, and 200/20 = 10 recovers the 10x.
+#     scintillator GGG:Eu/GGG ESRF #AJ62.2, 21 um.
+#
+#   Vieworks, slot 1
+#     scintillator LuAG:Ce, 100 um, and detector pixel 3.76 um and the 2x
+#       configuration -- all from Sam, 2026-12-07.  3.76 agrees with the
+#       Sony IMX455 datasheet, and 3.76 / 1.8797 = 2.0003 recovers the 2x
+#       independently.
+#     image pixel 1.8796973802058285 um -- the calibration already in use,
+#       read back out of Real_Permafrost_3_200.h5.
+#     tube length 200 mm -- from Alan's lens table, 2026-12-07.  The 2.00x
+#       entry on the low-mag system is f_obj = 100 with f_tube = 200, and
+#       f_tube = 200 is in any case the only column whose max sensor
+#       diagonal, 44 mm, covers the IMX455's 43.2 mm.
+#
+# Until today none of this followed the camera: every Vieworks scan was
+# written with the ORCA's 4.60 um, 10x and GGG scintillator.
+#
+# These are autosaved, so the values here apply only on the first boot after
+# the records are created.  Change them afterwards with caput or on the
+# screen.
 file "$(TOP)/db/tomoScan_19BM.template"
 {
-pattern
-{  P,       R,             BEAM_READY,        READY_VALUE,          SHUTTER_STATUS,           LINE,  CAMERA_MOTOR, CAMERA_SELECT, CAMERA_POS_0, CAMERA_POS_1,  CAMERA_0,      CAMERA_1,       FILE_PLUGIN_0,      FILE_PLUGIN_1}
-{19bm:, TomoScan:, S19BM-PSS:FES:FEEPSPermitM,      1,      S19BM-PSS:FES:BeamBlockingM.VAL, Line0, 19bmSoft:m24,       1,          -100.64,      -100.64,    19bmOrca:, 19bmVieworks:, 19bmOrca:HDF1:, 19bmVieworks:HDF1:}
+{  P          = "19bm:",
+   R          = "TomoScan:",
+   BEAM_READY = "S19BM-PSS:FES:FEEPSPermitM",
+   READY_VALUE= "1",
+   SHUTTER_STATUS = "S19BM-PSS:FES:BeamBlockingM.VAL",
+   LINE       = "Line0",
+
+   CAMERA_MOTOR  = "19bmSoft:m24",
+   CAMERA_SELECT = "1",
+   CAMERA_POS_0  = "-100.64",
+   CAMERA_POS_1  = "-100.64",
+   CAMERA_0      = "19bmOrca:",
+   CAMERA_1      = "19bmVieworks:",
+   FILE_PLUGIN_0 = "19bmOrca:HDF1:",
+   FILE_PLUGIN_1 = "19bmVieworks:HDF1:",
+
+   SCINT_TYPE_0  = "GGG:Eu/GGG ESRF #AJ62.2",
+   SCINT_THICK_0 = "21",
+   IMG_PIXEL_0   = "0.46210720887245843",
+   DET_PIXEL_0   = "4.6",
+   OBJECTIVE_0   = "10x",
+   TUBE_0        = "200",
+
+   SCINT_TYPE_1  = "LuAG:Ce",
+   SCINT_THICK_1 = "100",
+   IMG_PIXEL_1   = "1.8796973802058285",
+   DET_PIXEL_1   = "3.76",
+   OBJECTIVE_1   = "2x",
+   TUBE_1        = "200"
+}
 }

@@ -30,6 +30,21 @@ EPSILON = .001
 # minute; this is a stuck-stage timeout, not a motion estimate.
 MOTOR_TIMEOUT = 300
 
+# The optics metadata that describes the optical system rather than the
+# station, and so follows the camera.  At 19-BM each camera sits behind a
+# complete Optique Peter of its own -- its own scintillator, objective and
+# tube -- so all six move together.  True marks a string-valued record.
+#
+# These are the records written into every data file through
+# TomoScanDetectorAttributes.xml, so a stale one is not a display problem:
+# it lands in /measurement and from there in the reconstruction.
+OPTICS_METADATA = (('ScintillatorType',      True),
+                   ('ScintillatorThickness', False),
+                   ('ImagePixelSize',        False),
+                   ('DetectorPixelSize',     False),
+                   ('CameraObjective',       True),
+                   ('CameraTubeLength',      False))
+
 # Sensor readout time in seconds for the Vieworks VP-61MX.
 #
 # TomoScan.compute_frame_time() keys its readout table off the camera model and
@@ -529,6 +544,24 @@ class TomoScan19BM(TomoScanPSO):
                 return
             log.info('Optics X at %.4f', arrived)
 
+            # Move the optics metadata with the camera.  Save before loading:
+            # the live records are the one place these are edited, so a value
+            # calibrated since the last switch belongs to the camera on its
+            # way out and would otherwise be lost under the incoming set.
+            outgoing = self.camera_index(old_camera)
+            if outgoing is None:
+                log.warning('%s matches neither Camera0PVPrefix nor '
+                            'Camera1PVPrefix, so the optics metadata in the '
+                            'live records cannot be filed and will be '
+                            'overwritten', old_camera)
+            else:
+                saved = self.copy_optics_metadata('', str(outgoing))
+                log.info('optics metadata: saved %d records to camera %d',
+                         saved, outgoing)
+            loaded = self.copy_optics_metadata(str(select), '')
+            log.info('optics metadata: loaded %d records from camera %d',
+                     loaded, select)
+
             # Rebuild every camera and file-plugin PV against the new prefix.
             count = self.repoint_pvs({old_plugin: new_plugin,
                                       old_camera: new_camera})
@@ -558,6 +591,50 @@ class TomoScan19BM(TomoScanPSO):
             log.error('camera switch failed')
             log.error(traceback.format_exc())
             self.set_camera_selected()
+
+    def camera_index(self, prefix):
+        """Which camera slot an areaDetector prefix belongs to, or None.
+
+        Derived from Camera0PVPrefix / Camera1PVPrefix rather than from
+        CameraSelected, because CameraSelected reads Unknown whenever the
+        camera IOC is down and would then file the metadata under the wrong
+        camera -- or under none.
+        """
+        for index in (0, 1):
+            pv = self.epics_pvs.get('Camera%dPVPrefix' % index)
+            if pv is not None and pv.get(as_string=True) == prefix:
+                return index
+        return None
+
+    def copy_optics_metadata(self, source, destination):
+        """Copy one set of optics metadata records onto another.
+
+        ``source`` and ``destination`` are the suffix of the record set:
+        ``''`` for the live records that get written into the data files,
+        ``'0'`` or ``'1'`` for a camera's saved set.
+
+        Returns the number of records copied.  Anything that cannot be read
+        is logged and skipped rather than written as a default, because a
+        plausible wrong number in /measurement is worse than an unchanged
+        one -- it cannot be spotted later.
+        """
+        copied = 0
+        for name, is_string in OPTICS_METADATA:
+            src = self.epics_pvs.get(name + source)
+            dst = self.epics_pvs.get(name + destination)
+            if src is None or dst is None:
+                missing = name + (source if src is None else destination)
+                log.warning('optics metadata: %s does not exist, not copied',
+                            missing)
+                continue
+            value = src.get(as_string=is_string)
+            if value is None:
+                log.warning('optics metadata: %s did not read, %s left alone',
+                            src.pvname, dst.pvname)
+                continue
+            dst.put(value, wait=True, timeout=5)
+            copied += 1
+        return copied
 
     def repoint_pvs(self, mapping):
         """Rebuilds every control PV whose name starts with one of the old prefixes.

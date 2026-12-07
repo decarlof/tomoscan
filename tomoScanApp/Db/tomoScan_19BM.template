@@ -217,6 +217,114 @@ record(stringout, "$(P)$(R)FilePlugin1PVPrefix")
    field(PINI, "YES")
 }
 
+####################
+# Per-camera optics metadata
+####################
+#
+# The six records above under "Optics information" are what gets written
+# into every data file.  They describe the optical system, and at 19-BM each
+# camera has a complete one of its own -- its own scintillator, objective and
+# tube -- so all six belong to the camera, not to the station.
+#
+# These twelve hold one saved set per camera.  On a camera switch the server
+# copies the live records into the OUTGOING camera's set and then loads the
+# INCOMING camera's set over the live records.  Saving first is what makes
+# the live records remain the single place to edit: a value calibrated during
+# an experiment is filed under the camera it describes instead of being
+# overwritten at the next switch.
+#
+# Autosaved, like the rest of the switch.  Change them with caput or on the
+# screen, never by editing tomoScan.substitutions -- the saved value wins at
+# boot.
+
+record(stringout, "$(P)$(R)ScintillatorType0")
+{
+   field(VAL,  "$(SCINT_TYPE_0=Unknown)")
+   field(PINI, "YES")
+}
+
+record(stringout, "$(P)$(R)ScintillatorType1")
+{
+   field(VAL,  "$(SCINT_TYPE_1=Unknown)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)ScintillatorThickness0")
+{
+   field(PREC, "0")
+   field(EGU,  "microns")
+   field(VAL,  "$(SCINT_THICK_0=0)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)ScintillatorThickness1")
+{
+   field(PREC, "0")
+   field(EGU,  "microns")
+   field(VAL,  "$(SCINT_THICK_1=0)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)ImagePixelSize0")
+{
+   field(PREC, "4")
+   field(EGU,  "microns")
+   field(VAL,  "$(IMG_PIXEL_0=0)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)ImagePixelSize1")
+{
+   field(PREC, "4")
+   field(EGU,  "microns")
+   field(VAL,  "$(IMG_PIXEL_1=0)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)DetectorPixelSize0")
+{
+   field(PREC, "2")
+   field(EGU,  "microns")
+   field(VAL,  "$(DET_PIXEL_0=0)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)DetectorPixelSize1")
+{
+   field(PREC, "2")
+   field(EGU,  "microns")
+   field(VAL,  "$(DET_PIXEL_1=0)")
+   field(PINI, "YES")
+}
+
+record(stringout, "$(P)$(R)CameraObjective0")
+{
+   field(VAL,  "$(OBJECTIVE_0=Unknown)")
+   field(PINI, "YES")
+}
+
+record(stringout, "$(P)$(R)CameraObjective1")
+{
+   field(VAL,  "$(OBJECTIVE_1=Unknown)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)CameraTubeLength0")
+{
+   field(PREC, "0")
+   field(EGU,  "mm")
+   field(VAL,  "$(TUBE_0=0)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)CameraTubeLength1")
+{
+   field(PREC, "0")
+   field(EGU,  "mm")
+   field(VAL,  "$(TUBE_1=0)")
+   field(PINI, "YES")
+}
+
 record(stringout, "$(P)$(R)CameraObjective")
 {
    field(VAL,  "Unknown")

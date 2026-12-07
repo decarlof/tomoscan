@@ -50,6 +50,22 @@ $(P)$(R)Camera1PVPrefix
 $(P)$(R)FilePlugin0PVPrefix
 $(P)$(R)FilePlugin1PVPrefix
 
+# Per-camera optics metadata, saved and reloaded by switch_camera().  Listed
+# here for both reasons this file serves: autosave persists them, and the
+# python server needs them in epics_pvs to do the copying.
+$(P)$(R)ScintillatorType0
+$(P)$(R)ScintillatorType1
+$(P)$(R)ScintillatorThickness0
+$(P)$(R)ScintillatorThickness1
+$(P)$(R)ImagePixelSize0
+$(P)$(R)ImagePixelSize1
+$(P)$(R)DetectorPixelSize0
+$(P)$(R)DetectorPixelSize1
+$(P)$(R)CameraObjective0
+$(P)$(R)CameraObjective1
+$(P)$(R)CameraTubeLength0
+$(P)$(R)CameraTubeLength1
+
 ####################
 # Sample information
 ####################
