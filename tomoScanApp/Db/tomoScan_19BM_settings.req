@@ -41,10 +41,16 @@ $(P)$(R)CameraTubeLength
 # callback and move Optics X simply because the IOC rebooted.  Which camera is
 # in use already persists through CameraPVPrefix, which autosave does save, and
 # the server derives CameraSelect from the camera it actually connected to.
-# CameraSelected is absent for the same reason; see tomoscan_19bm.py.
-$(P)$(R)CameraMotorPVName
-$(P)$(R)CameraPos0
-$(P)$(R)CameraPos1
+# CameraSelected and CameraSetPreset are absent for the same reason: the
+# first is derived state the server rewrites at every start, and the second
+# is a command -- a restore writing 1 would teach a preset at boot.
+# See tomoscan_19bm.py.
+$(P)$(R)CameraMotorXPVName
+$(P)$(R)CameraMotorYPVName
+$(P)$(R)Camera0PosX
+$(P)$(R)Camera1PosX
+$(P)$(R)Camera0PosY
+$(P)$(R)Camera1PosY
 $(P)$(R)Camera0PVPrefix
 $(P)$(R)Camera1PVPrefix
 $(P)$(R)FilePlugin0PVPrefix

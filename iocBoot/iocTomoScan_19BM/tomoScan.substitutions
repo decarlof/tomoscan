@@ -79,19 +79,35 @@ pattern
 # all the time; factdetector has the memory and separate frame grabbers for
 # both, so there is nothing to shut down.
 #
-# CAMERA_POS_0 and CAMERA_POS_1 are Optics X dial positions in mm.  Camera 0
-# is the ORCA, camera 1 the Vieworks, matching the CameraSelected record the
-# mct_main.adl panel outlines key off (calc="A==0" / "A==1").
+# Two axes move on a camera change.  Optics X (19bmSoft:m24) selects the
+# camera; Optics Y (19bmSoft:m11) centres it on the same spot, so the field
+# of view does not shift between cameras.  Camera 0 is the ORCA, camera 1 the
+# Vieworks, matching the CameraSelected record the mct_main.adl panel
+# outlines key off (calc="A==0" / "A==1").
 #
-# Both are set to -100.64 for now, the Vieworks position measured 2026-12-06,
-# because the ORCA position has not been found yet.  Equal presets make the
-# switch a no-op on the motor, so it can be exercised safely before anyone
-# knows where the ORCA sits.  MEASURE THE ORCA POSITION AND SET CAMERA_POS_0
-# BEFORE RELYING ON THE BUTTON -- and set it with caput, not here: these
-# records are autosaved, so after the first boot the .sav value wins and
-# editing this file does nothing.
+# EVERY PRESET BELOW IS STILL A PLACEHOLDER.  Both X presets are -100.64, the
+# Vieworks position measured 2026-12-06, and both Y presets are -0.02, the
+# Optics Y position on 2026-12-07.  Equal presets per axis make the switch a
+# no-op on the stages, so it can be exercised safely before anyone knows
+# where the ORCA sits.  A switch therefore repoints tomoscan and swaps the
+# optics metadata correctly but does NOT bring the other camera into the
+# beam -- which is silent, so measure before trusting it.
 #
-#   caput 19bm:TomoScan:CameraPos0 <mm>
+# Set them with the Set button, or with caput, but not here: these records
+# are autosaved, so after the first boot the .sav value wins and editing
+# this file does nothing.
+#
+# The Set button (CameraSetPreset) is the intended way.  Put the camera in
+# the beam, centre it by hand, press Set, and the stages' present positions
+# become that camera's preset.  It writes the slot the SERVER is pointed at,
+# which is the camera whose picture is on the screen -- so to teach the
+# other camera, select it first, align, then press Set.
+#
+#   caput 19bm:TomoScan:Camera0PosX <mm>
+#   caput 19bm:TomoScan:Camera0PosY <mm>
+#
+# An axis can be opted out of by blanking its CAMERA_MOTOR_* entry; the
+# switch then leaves that stage alone.
 #
 # CAMERA_SELECT is the only one of the group autosave does not own, so its
 # value here does apply at every boot.  It is a request record and the server
@@ -143,10 +159,13 @@ file "$(TOP)/db/tomoScan_19BM.template"
    SHUTTER_STATUS = "S19BM-PSS:FES:BeamBlockingM.VAL",
    LINE       = "Line0",
 
-   CAMERA_MOTOR  = "19bmSoft:m24",
-   CAMERA_SELECT = "1",
-   CAMERA_POS_0  = "-100.64",
-   CAMERA_POS_1  = "-100.64",
+   CAMERA_MOTOR_X = "19bmSoft:m24",
+   CAMERA_MOTOR_Y = "19bmSoft:m11",
+   CAMERA_SELECT  = "1",
+   CAMERA_0_POS_X = "-100.64",
+   CAMERA_1_POS_X = "-100.64",
+   CAMERA_0_POS_Y = "-0.02",
+   CAMERA_1_POS_Y = "-0.02",
    CAMERA_0      = "19bmOrca:",
    CAMERA_1      = "19bmVieworks:",
    FILE_PLUGIN_0 = "19bmOrca:HDF1:",

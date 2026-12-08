@@ -166,27 +166,83 @@ record(mbbo, "$(P)$(R)CameraSelect")
    field(PINI, "NO")
 }
 
-# The single motor that carries the two optical systems: Optics X.
-record(stringout, "$(P)$(R)CameraMotorPVName")
+# The motors that carry the two optical systems.  Two axes: Optics X
+# selects the camera, Optics Y centres it on the same spot.  Per axis, not
+# per camera -- both cameras ride the same two stages.
+#
+# Leave an axis blank to opt out of it: switch_camera() then does not move
+# it.  Resolved once at server start, like every other *PVName in tomoscan,
+# so changing one needs a python server restart.
+record(stringout, "$(P)$(R)CameraMotorXPVName")
 {
-   field(VAL,  "$(CAMERA_MOTOR=19bmSoft:m24)")
+   field(VAL,  "$(CAMERA_MOTOR_X=19bmSoft:m24)")
    field(PINI, "YES")
 }
 
-# Optics X dial position that puts each camera in the beam.
-record(ao, "$(P)$(R)CameraPos0")
+record(stringout, "$(P)$(R)CameraMotorYPVName")
 {
-   field(PREC, "3")
-   field(EGU,  "mm")
-   field(VAL,  "$(CAMERA_POS_0=-100.64)")
+   field(VAL,  "$(CAMERA_MOTOR_Y=19bmSoft:m11)")
    field(PINI, "YES")
 }
 
-record(ao, "$(P)$(R)CameraPos1")
+# Dial positions that put each camera in the beam, one per camera per axis.
+#
+# Named Camera<N>Pos<Axis> to match the other per-camera configuration
+# records -- Camera0PVPrefix, FilePlugin0PVPrefix -- so everything about one
+# camera sorts together in a PV list.  The per-camera *metadata* records
+# below use the opposite order, ScintillatorType0, because those group more
+# usefully by quantity than by camera.
+# Teaches the presets from where the stages are standing now.  The presets
+# are stage coordinates, and the only honest way to get them is to put the
+# camera in the beam, centre it by hand, and record where that was -- so the
+# screen offers a button for it rather than asking for a caput.
+#
+# One button, on its own row rather than in either camera's column, because
+# it is not a per-column action: the slot is decided here, from the camera
+# the server is pointed at.
+#
+# That is taken from the server's own camera prefix, not from CameraSelect.
+# The prefix is what the live image on the screen comes from and stays right
+# even when the camera IOC is down, while CameraSelect is a request and may
+# be mid-switch.
+#
+# Like CameraSelect, deliberately not in the .req file -- it is a command,
+# not a setting, and restoring it at boot would fire it.
+record(bo, "$(P)$(R)CameraSetPreset")
+{
+   field(ZNAM, "Done")
+   field(ONAM, "Set")
+}
+
+record(ao, "$(P)$(R)Camera0PosX")
 {
    field(PREC, "3")
    field(EGU,  "mm")
-   field(VAL,  "$(CAMERA_POS_1=-100.64)")
+   field(VAL,  "$(CAMERA_0_POS_X=-100.64)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)Camera1PosX")
+{
+   field(PREC, "3")
+   field(EGU,  "mm")
+   field(VAL,  "$(CAMERA_1_POS_X=-100.64)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)Camera0PosY")
+{
+   field(PREC, "3")
+   field(EGU,  "mm")
+   field(VAL,  "$(CAMERA_0_POS_Y=-0.02)")
+   field(PINI, "YES")
+}
+
+record(ao, "$(P)$(R)Camera1PosY")
+{
+   field(PREC, "3")
+   field(EGU,  "mm")
+   field(VAL,  "$(CAMERA_1_POS_Y=-0.02)")
    field(PINI, "YES")
 }
 

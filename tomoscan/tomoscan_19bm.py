@@ -25,10 +25,16 @@ from tomoscan import log
 
 EPSILON = .001
 
-# Seconds allowed for the Optics X move that changes camera.  The whole travel
-# is about 107 mm at VELO = 2.5 mm/s, so a full-length move takes under a
-# minute; this is a stuck-stage timeout, not a motion estimate.
+# Seconds allowed for each stage move that changes camera.  The longest is
+# Optics X at about 107 mm of travel at VELO = 2.5 mm/s, under a minute for
+# the full length; this is a stuck-stage timeout, not a motion estimate.
 MOTOR_TIMEOUT = 300
+
+# The stages a camera change moves, in the order they are moved.  X selects
+# the camera; Y re-centres the new one on the same spot so the field of view
+# does not shift.  Each needs a CameraMotor<axis>PVName and a
+# Camera<n>Pos<axis> per camera; blank the motor name to opt an axis out.
+CAMERA_AXES = ('X', 'Y')
 
 # The optics metadata that describes the optical system rather than the
 # station, and so follows the camera.  At 19-BM each camera sits behind a
@@ -254,11 +260,19 @@ class TomoScan19BM(TomoScanPSO):
         # Camera switch.  CameraSelect is created here rather than listed in
         # tomoScan_19BM_settings.req, for the reason set out in that file: an
         # entry there is restored by autosave at every IOC boot, and the
-        # restore write would fire this callback -- moving Optics X because
+        # restore write would fire this callback -- moving the optics because
         # the IOC rebooted.
+        # CameraSetPreset is built here for the same reason: it is a command,
+        # and a restore writing 1 at boot would fire it.
+        #
+        # Both callbacks are attached only after epics_pvs is rebuilt, so a
+        # write arriving between the two cannot find a handler reaching into
+        # a dictionary that has not been refreshed yet.
         self.control_pvs['CameraSelect'] = PV(self.tomoscan_prefix + 'CameraSelect')
+        self.control_pvs['CameraSetPreset'] = PV(self.tomoscan_prefix + 'CameraSetPreset')
         self.epics_pvs = {**self.config_pvs, **self.control_pvs}
         self.control_pvs['CameraSelect'].add_callback(self.pv_callback_19bm)
+        self.control_pvs['CameraSetPreset'].add_callback(self.pv_callback_19bm)
 
         log.setup_custom_logger("./tomoscan.log")
 
@@ -446,15 +460,21 @@ class TomoScan19BM(TomoScanPSO):
         if pvname.endswith('CameraSelect'):
             thread = threading.Thread(target=self.switch_camera, args=())
             thread.start()
+        # Only on the press.  The handler clears the record when it is done,
+        # and that write comes back through here as value 0.
+        elif pvname.endswith('CameraSetPreset') and value == 1:
+            thread = threading.Thread(target=self.set_camera_preset, args=())
+            thread.start()
 
     def switch_camera(self):
-        """Moves Optics X to the selected camera and repoints tomoscan at it.
+        """Moves the optics to the selected camera and repoints tomoscan at it.
 
-        19-BM has two cameras, each with its own Optique Peter, sitting side by
-        side on Optics X.  Changing camera is one motor move plus a change of
-        areaDetector prefix -- there is no multi-motor choreography to
-        coordinate, so unlike 2-BM there is no mctOptics IOC and this is the
-        whole of it.
+        19-BM has two cameras, each with its own Optique Peter, sitting side
+        by side on Optics X.  Changing camera is Optics X to bring the new
+        camera in, Optics Y to put its field of view back on the same spot,
+        and a change of areaDetector prefix -- there is no multi-motor
+        choreography to coordinate, so unlike 2-BM there is no mctOptics IOC
+        and this is the whole of it.
 
         No server restart is needed, which is the reason this exists.
         ``read_pv_file()`` resolves CameraPVPrefix once, at startup, and binds
@@ -465,11 +485,12 @@ class TomoScan19BM(TomoScanPSO):
         Nothing else moves.  The focus and camera-rotation adjustments belong
         to each optical system separately and stay where they were left.
 
-        Optics X is moved only when the camera really changes.  Re-selecting
-        the camera that is already in use is a no-op, so a position set by hand
-        for fine alignment survives a server restart, or a redundant write to
-        CameraSelect, instead of being pulled back to the preset.  To return to
-        the preset, write the motor directly.
+        The stages move only when the camera really changes.  Re-selecting
+        the camera that is already in use is a no-op, so a position set by
+        hand for fine alignment survives a server restart, or a redundant
+        write to CameraSelect, instead of being pulled back to the preset.
+        To return to the preset, write the motors directly; to keep the
+        hand-set position, press Set and it becomes the preset.
         """
         if self.scan_is_running:
             log.error('a scan is running; not switching camera')
@@ -488,23 +509,22 @@ class TomoScan19BM(TomoScanPSO):
 
             new_camera = self.epics_pvs['Camera%dPVPrefix' % select].get(as_string=True)
             new_plugin = self.epics_pvs['FilePlugin%dPVPrefix' % select].get(as_string=True)
-            position   = self.epics_pvs['CameraPos%d' % select].get()
-            if not new_camera or not new_plugin or position is None:
-                log.error('camera %d is not configured: prefix=%r plugin=%r position=%r',
-                          select, new_camera, new_plugin, position)
+            if not new_camera or not new_plugin:
+                log.error('camera %d is not configured: prefix=%r plugin=%r',
+                          select, new_camera, new_plugin)
                 return
 
             old_camera = self.pv_prefixes['Camera']
             old_plugin = self.pv_prefixes['FilePlugin']
 
             if new_camera == old_camera and new_plugin == old_plugin:
-                log.info('camera %d (%s) is already selected; Optics X not moved',
+                log.info('camera %d (%s) is already selected; optics not moved',
                          select, new_camera)
                 self.set_camera_selected()
                 return
 
-            log.info('switching to camera %d: %s, file plugin %s, Optics X to %.4f',
-                     select, new_camera, new_plugin, position)
+            log.info('switching to camera %d: %s, file plugin %s',
+                     select, new_camera, new_plugin)
 
             # 3 is "Moving" on CameraSelected.  mct_main.adl outlines the
             # selected camera's panel on A==0 and A==1, so while this is set
@@ -512,37 +532,19 @@ class TomoScan19BM(TomoScanPSO):
             # progress rather than claiming a camera that is still moving.
             PV(self.tomoscan_prefix + 'CameraSelected').put(3, wait=True, timeout=5)
 
-            motor = self.control_pvs.get('CameraMotor')
-            if motor is None or not motor.connected:
-                name = self.epics_pvs['CameraMotorPVName'].get(as_string=True)
-                log.error('the camera motor (%s) is not connected; '
-                          'not switching camera', name)
-                self.set_camera_selected()
-                return
-
-            # Put-completion on a motor .VAL returns when the move finishes;
-            # the DMOV poll afterwards is belt and braces for the case where
-            # the record completes the put without having settled.
-            dmov = PV(motor.pvname + '.DMOV')
-            rbv  = PV(motor.pvname + '.RBV')
-            motor.put(position, wait=True, timeout=MOTOR_TIMEOUT)
-            self.wait_pv(dmov, 1, timeout=MOTOR_TIMEOUT)
-
-            # Verify the stage actually arrived before believing the new
-            # camera is in the beam.  A move stopped by a limit, or by someone
-            # hitting Stop, would otherwise leave tomoscan talking to a camera
-            # that is not looking at the sample.  The prefixes are left alone
-            # in that case: pointing at the camera that is still in place is
-            # the lesser wrong, and the mismatch between CameraSelect and
-            # CameraSelected makes it visible on the screen.
-            arrived = rbv.get()
-            deadband = PV(motor.pvname + '.RDBD').get() or 0.0
-            if arrived is None or abs(arrived - position) > max(deadband, 0.001):
-                log.error('Optics X did not reach %.4f (stopped at %s); '
-                          'camera NOT switched', position, arrived)
-                self.set_camera_selected()
-                return
-            log.info('Optics X at %.4f', arrived)
+            # X selects the camera, Y re-centres it on the same spot.  Moved
+            # one after the other rather than together: the second move is
+            # short, and sequencing keeps each arrival attributable to its
+            # own axis in the log.
+            #
+            # If either fails the prefixes are left alone, which leaves the
+            # stages part-moved -- but pointing tomoscan at a camera that is
+            # not in the beam is the worse of the two, and the disagreement
+            # between CameraSelect and CameraSelected shows it on the screen.
+            for axis in CAMERA_AXES:
+                if not self.move_camera_axis(axis, select):
+                    self.set_camera_selected()
+                    return
 
             # Move the optics metadata with the camera.  Save before loading:
             # the live records are the one place these are edited, so a value
@@ -591,6 +593,144 @@ class TomoScan19BM(TomoScanPSO):
             log.error('camera switch failed')
             log.error(traceback.format_exc())
             self.set_camera_selected()
+
+    def move_camera_axis(self, axis, select):
+        """Move one camera-positioning stage to the selected camera's preset.
+
+        Returns True if the stage arrived, or if the axis is not configured
+        -- blanking ``CameraMotor<axis>PVName`` is how an axis is opted out
+        of, so an unconfigured one is a success, not a failure.  Returns
+        False if the stage is missing, unreadable, or did not arrive.
+
+        Parameters
+        ----------
+        axis : str
+            ``'X'`` or ``'Y'``, matching the record names.
+        select : int
+            The camera being switched to, 0 or 1.
+        """
+        name_pv = self.epics_pvs.get('CameraMotor%sPVName' % axis)
+        configured = (name_pv.get(as_string=True) or '').strip() if name_pv else ''
+        if not configured:
+            log.info('no camera motor configured for %s, not moved', axis)
+            return True
+
+        motor = self.control_pvs.get('CameraMotor%s' % axis)
+        if motor is None or not motor.connected:
+            log.error('the camera %s motor (%s) is not connected; '
+                      'not switching camera', axis, configured)
+            return False
+
+        target_pv = self.epics_pvs.get('Camera%dPos%s' % (select, axis))
+        target = target_pv.get() if target_pv is not None else None
+        if target is None:
+            log.error('Camera%dPos%s is missing or unreadable; '
+                      'not switching camera', select, axis)
+            return False
+
+        log.info('moving %s (%s) to %.4f', axis, motor.pvname, target)
+
+        # Put-completion on a motor .VAL returns when the move finishes; the
+        # DMOV poll after it is belt and braces for the case where the record
+        # completes the put without having settled.
+        dmov = PV(motor.pvname + '.DMOV')
+        rbv  = PV(motor.pvname + '.RBV')
+        motor.put(target, wait=True, timeout=MOTOR_TIMEOUT)
+        self.wait_pv(dmov, 1, timeout=MOTOR_TIMEOUT)
+
+        # Each axis is judged against its own retry deadband, which differ by
+        # a factor of forty here: Optics X is 0.025 mm, Optics Y 0.000635.
+        # The floor keeps a zero or missing RDBD from turning this into an
+        # exact-equality test that no real stage would pass.
+        arrived = rbv.get()
+        deadband = PV(motor.pvname + '.RDBD').get() or 0.0
+        if arrived is None or abs(arrived - target) > max(deadband, 0.001):
+            log.error('%s did not reach %.4f (stopped at %s); '
+                      'camera NOT switched', axis, target, arrived)
+            return False
+        log.info('%s at %.4f', axis, arrived)
+        return True
+
+    def set_camera_preset(self):
+        """Records where the stages are now as the current camera's preset.
+
+        The presets are stage coordinates and there is no way to compute
+        them: the camera has to be put in the beam and centred by hand, and
+        then that position written down.  This writes it down, so the
+        alignment ends at a button rather than at a caput.
+
+        The slot written is the one this server is pointed at -- taken from
+        the camera prefix in use, not from CameraSelect.  What is being
+        recorded is where the camera now in the beam sits, and the prefix is
+        the only thing that still says which camera that is when the camera
+        IOC is down.  CameraSelect is a request and may be mid-switch.
+        """
+        try:
+            # 3 is "Moving".  Mid-switch the stages are somewhere between two
+            # presets, and recording that would teach a position that is not
+            # either camera's.
+            if PV(self.tomoscan_prefix + 'CameraSelected').get() == 3:
+                log.error('a camera switch is in progress; '
+                          'not setting a preset')
+                return
+
+            select = self.camera_index(self.pv_prefixes['Camera'])
+            if select is None:
+                log.error('the camera prefix in use (%s) is neither '
+                          'Camera0PVPrefix nor Camera1PVPrefix; '
+                          'not setting a preset', self.pv_prefixes['Camera'])
+                return
+
+            # Read both axes before writing either.  A preset is a pair of
+            # coordinates, and half of one -- X taught, Y left at the other
+            # camera's value -- would send the next switch somewhere that
+            # was never a real position.
+            taught = {}
+            for axis in CAMERA_AXES:
+                name_pv = self.epics_pvs.get('CameraMotor%sPVName' % axis)
+                configured = (name_pv.get(as_string=True) or '').strip() \
+                    if name_pv else ''
+                if not configured:
+                    continue
+                motor = self.control_pvs.get('CameraMotor%s' % axis)
+                if motor is None or not motor.connected:
+                    log.error('the camera %s motor (%s) is not connected; '
+                              'not setting a preset', axis, configured)
+                    return
+                # .RBV, not .VAL: where the stage is, not where it was last
+                # told to go.  They differ after a move that was stopped,
+                # and it is the real position that is worth keeping.
+                here = PV(motor.pvname + '.RBV').get()
+                if here is None:
+                    log.error('could not read %s (%s.RBV); '
+                              'not setting a preset', axis, motor.pvname)
+                    return
+                taught[axis] = here
+
+            if not taught:
+                log.error('no camera motors are configured; '
+                          'nothing to set a preset from')
+                return
+
+            for axis, here in taught.items():
+                target_pv = self.epics_pvs.get('Camera%dPos%s' % (select, axis))
+                if target_pv is None:
+                    log.error('Camera%dPos%s does not exist', select, axis)
+                    continue
+                was = target_pv.get()
+                target_pv.put(here, wait=True, timeout=5)
+                # Both values logged: a preset overwritten by accident is
+                # recoverable from the log, and nothing else records it.
+                log.info('Camera%dPos%s: %s -> %.4f', select, axis, was, here)
+        except Exception as exc:
+            log.error('could not set the camera preset: %s', exc)
+        finally:
+            # Release the button whatever happened, so it is pressable again
+            # rather than stuck reading "Set".
+            try:
+                self.control_pvs['CameraSetPreset'].put(0, wait=True, timeout=5)
+            except Exception:
+                pass
 
     def camera_index(self, prefix):
         """Which camera slot an areaDetector prefix belongs to, or None.
