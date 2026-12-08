@@ -124,7 +124,7 @@ VIEWORKS_MODEL = 'VP-61MX-M18H0'
 # Orca readout varies more with ROI and pixel format than this single constant
 # can track, so the margin has to cover that spread rather than just CA jitter.
 ORCA_FIRE_READOUT = 0.009
-ORCA_FIRE_READOUT_MARGIN = 1.10
+ORCA_FIRE_READOUT_MARGIN = 1.01   # was 1.10 when readout was added to the exposure
 ORCA_FIRE_MODELS = ('C16240-20UP', 'ORCA Fire')
 
 # ---------------------------------------------------------------------------
@@ -314,6 +314,10 @@ class TomoScan19BM(TomoScanPSO):
         # TriggerMode is inert -- it does not reach the camera.
         self.control_pvs['CamHamaTriggerSource']    = PV(camera_prefix + 'HamaTriggerSource')
         self.control_pvs['CamHamaTriggerSourceRBV'] = PV(camera_prefix + 'HamaTriggerSource_RBV')
+        # DCAM_IDPROP_TRIGGERACTIVE: Edge / Level / Syncreadout.  Set to
+        # Syncreadout for PSO triggering, see set_trigger_mode_orca_fire().
+        self.control_pvs['CamHamaTriggerActive']    = PV(camera_prefix + 'HamaTriggerActive')
+        self.control_pvs['CamHamaTriggerActiveRBV'] = PV(camera_prefix + 'HamaTriggerActive_RBV')
 
         self.epics_pvs = {**self.config_pvs, **self.control_pvs}
 
@@ -1017,7 +1021,8 @@ class TomoScan19BM(TomoScanPSO):
 
         Trigger shaping stays where the IOC holds it and is not written here:
         ``HamaTriggerMode`` = Normal (one frame per pulse),
-        ``HamaTriggerActive`` = Edge, and ``HamaTriggerPolarity``, which is
+        ``HamaTriggerActive`` = Syncreadout (set here for PSOExternal), and
+        ``HamaTriggerPolarity``, which is
         settable on the detector screen if the PSO edge sense ever changes.
         """
         self.epics_pvs['CamAcquire'].put('Done')
@@ -1040,6 +1045,11 @@ class TomoScan19BM(TomoScanPSO):
             self.epics_pvs['CamHamaTriggerSource'].put('Internal', wait=True)
             self.epics_pvs['CamImageMode'].put('Multiple')
             self.epics_pvs['CamNumImages'].put(self.num_angles, wait=True)
+            # The input trigger for the PSO pulses is Sync Readout: each
+            # pulse starts the readout of the previous frame and the exposure
+            # of the next one.  Set before the source goes External.
+            self.epics_pvs['CamHamaTriggerActive'].put('Syncreadout', wait=True)
+            self.wait_pv(self.epics_pvs['CamHamaTriggerActiveRBV'], 2)
             self.epics_pvs['CamHamaTriggerSource'].put('External', wait=True)
             self.wait_pv(self.epics_pvs['CamHamaTriggerSourceRBV'], 1)
 
@@ -1088,7 +1098,12 @@ class TomoScan19BM(TomoScanPSO):
             # saves ~half the frames.  Use exposure + readout here instead; see
             # the comment on ORCA_FIRE_READOUT for why readout is a constant.
             exposure = self.epics_pvs['CamAcquireTimeRBV'].value
-            readout = ORCA_FIRE_READOUT
+            # No readout term: with HamaTriggerActive = Syncreadout the
+            # readout of frame N overlaps the exposure of N+1, so the trigger
+            # period is just the exposure plus a small margin.  Changed
+            # 2026-12-08; confirm with a short PSO scan that saved frames ==
+            # requested.  Previous: (exposure + ORCA_FIRE_READOUT) * 1.10.
+            readout = 0.0
             margin = ORCA_FIRE_READOUT_MARGIN
         else:
             return super().compute_frame_time()
