@@ -228,6 +228,32 @@ class TomoScan19BM(TomoScanPSO):
     """
 
     def __init__(self, pv_files, macros):
+        # Install the file handler FIRST, not last.
+        #
+        # Every beamline class calls this at the end of its own __init__, and
+        # at 2-BM that costs nothing because almost nothing precedes it.  Here
+        # setup_camera() runs first and does real work -- it connects the
+        # camera, reads Model_RBV, publishes CameraSelected and loads the
+        # NDAttributes and layout files -- so with the call at the end none of
+        # that reached tomoscan.log.  Startup went to stdout and vanished with
+        # the terminal.
+        #
+        # The cost of that showed on 2026-12-09: the server was killed at
+        # 00:48:16 mid-fly-scan and restarted by hand at 06:11, and the log
+        # recorded neither.  The outage was visible only as a five-hour gap
+        # between two timestamps, and the restart not at all -- the
+        # 'CameraSelected = ...' line that does sometimes appear after a
+        # restart comes from the CameraSelect monitor connecting later, which
+        # is asynchronous and not guaranteed, so its absence proves nothing.
+        #
+        # It goes before super().__init__() too.  The base class configures
+        # no logging of its own -- log.py's module logger is the only one --
+        # so nothing is overridden by being early, and read_pv_file() and the
+        # base class's PV setup get recorded as well.  setup_custom_logger()
+        # only adds handlers and opens the file in append mode, so calling it
+        # here costs nothing and loses no history.
+        log.setup_custom_logger("./tomoscan.log")
+
         super().__init__(pv_files, macros)
 
         # Rotation motor fields the base class does not define.  Needed by
@@ -279,8 +305,6 @@ class TomoScan19BM(TomoScanPSO):
         self.epics_pvs = {**self.config_pvs, **self.control_pvs}
         self.control_pvs['CameraSelect'].add_callback(self.pv_callback_19bm)
         self.control_pvs['CameraSetPreset'].add_callback(self.pv_callback_19bm)
-
-        log.setup_custom_logger("./tomoscan.log")
 
     def setup_camera(self):
         """Creates and initialises everything that depends on which camera is selected.
