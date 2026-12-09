@@ -30,6 +30,12 @@ EPSILON = .001
 # the full length; this is a stuck-stage timeout, not a motion estimate.
 MOTOR_TIMEOUT = 300
 
+# Seconds the front-end shutter is given to close before the scan is aborted.
+# A normal close takes 5-6 s, measured over every scan on 2026-12-08/09, so
+# this is twelve times the working value -- a stuck-shutter timeout, not a
+# motion estimate.  See wait_frontend_shutter_close() for why it is finite.
+SHUTTER_TIMEOUT = 60
+
 # The stages a camera change moves, in the order they are moved.  X selects
 # the camera; Y re-centres the new one on the same spot so the field of view
 # does not shift.  Each needs a CameraMotor<axis>PVName and a
@@ -860,9 +866,68 @@ class TomoScan19BM(TomoScanPSO):
             log.info('shutter status: %s', status)
             log.info('close shutter: %s, value: %s', pv, value)
             self.epics_pvs['CloseShutter'].put(value, wait=True)
-            self.wait_pv(self.epics_pvs['ShutterStatus'], SHUTTER_BLOCKED)
+            self.wait_frontend_shutter_close()
             status = self.epics_pvs['ShutterStatus'].get(as_string=True)
             log.info('shutter status: %s', status)
+
+    def wait_frontend_shutter_close(self, timeout=SHUTTER_TIMEOUT):
+        """Waits for the front-end shutter to close, retrying the close command.
+
+        The mirror of ``wait_frontend_shutter_open()``, and it exists because
+        the two were not mirrored.  Closing used to issue one pulse and then
+        wait on ``ShutterStatus`` with no retry and no timeout -- and this
+        class's ``wait_pv()`` defaults to ``float('inf')``.  On 2026-12-09 a
+        single pulse was missed at the end of a scan and the server sat in
+        that wait for 23 minutes with the beam on the sample, logging nothing,
+        until the shutter closed on its own.  Every other close that day took
+        5 to 6 s.  This shutter routinely needs more than one pulse -- the
+        open path has retried from the start, which is why only the close
+        side ever hung.
+
+        Two deliberate differences from the open version:
+
+        - No ``scan_is_running`` check.  Opening should give up when the scan
+          is aborted; closing should not.  A closed shutter is the safe state,
+          so an abort is a reason to keep trying, not to stop.
+        - A finite default timeout.  Retrying forever would keep the server
+          blocked, which is how the 23 minutes passed unnoticed.  A shutter
+          that has refused sixty pulses is a hardware or PSS problem that
+          needs a person, and the loud failure brings one sooner than silence
+          does.  The shutter can then be closed from mct_main.adl.
+
+        Raising is safe here: ``fly_scan()`` calls ``end_scan()`` inside a
+        try/except that falls back to ``_end_scan_after_failure()``, which
+        releases ``StartScan`` and ``scan_is_running`` and does not itself
+        touch the shutter.
+
+        Parameters
+        ----------
+        timeout : float
+            Maximum number of seconds to wait.  Negative means wait forever.
+
+        Raises
+        ------
+        ScanAbortError
+            If the timeout expires with the shutter still open.
+        """
+        start_time = time.time()
+        elapsed_time = 0
+        while True:
+            if self.epics_pvs['ShutterStatus'].get() == SHUTTER_BLOCKED:
+                log.info('shutter is closed in %f s', elapsed_time)
+                return
+            value = self.epics_pvs['CloseShutterValue'].get()
+            time.sleep(1.0)
+            elapsed_time = time.time() - start_time
+            # WARNING, not DEBUG: a close that needs retries is the signature
+            # of the failure above, and it left no trace in the log at all.
+            log.warning('waiting on shutter to close: %f s', elapsed_time)
+            self.epics_pvs['CloseShutter'].put(value, wait=True)
+            if 0 < timeout <= elapsed_time:
+                log.error('shutter did not close within %s s -- the beam may '
+                          'still be on the sample.  Close it by hand from the '
+                          'control screen.', timeout)
+                raise ScanAbortError
 
     def wait_frontend_shutter_open(self, timeout=-1):
         """Waits for the front-end shutter to open, retrying the open command.
