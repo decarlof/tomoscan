@@ -36,6 +36,16 @@ MOTOR_TIMEOUT = 300
 # motion estimate.  See wait_frontend_shutter_close() for why it is finite.
 SHUTTER_TIMEOUT = 60
 
+# How often the shutter status is polled while waiting for it to close, and
+# how often the close command is re-issued if it has not.  These are separate
+# on purpose.  A healthy close takes about 5 s of real shutter travel, so a
+# retry cadence of 1 s -- which is what the open path uses -- would re-pulse
+# the shutter five times and log five warnings on every normal scan.  Polling
+# often and re-pulsing rarely keeps the normal case silent and still recovers
+# a dropped pulse well inside SHUTTER_TIMEOUT.
+SHUTTER_POLL = 0.2
+SHUTTER_RETRY = 5.0
+
 # The stages a camera change moves, in the order they are moved.  X selects
 # the camera; Y re-centres the new one on the same spot so the field of view
 # does not shift.  Each needs a CameraMotor<axis>PVName and a
@@ -915,9 +925,15 @@ class TomoScan19BM(TomoScanPSO):
           so an abort is a reason to keep trying, not to stop.
         - A finite default timeout.  Retrying forever would keep the server
           blocked, which is how the 23 minutes passed unnoticed.  A shutter
-          that has refused sixty pulses is a hardware or PSS problem that
+          still open after SHUTTER_TIMEOUT is a hardware or PSS problem that
           needs a person, and the loud failure brings one sooner than silence
           does.  The shutter can then be closed from mct_main.adl.
+        - Polling and retrying run on separate clocks, SHUTTER_POLL and
+          SHUTTER_RETRY, where the open path uses one 1 s loop for both.
+          A healthy close takes about 5 s of real travel, so a 1 s retry
+          would re-pulse the shutter five times and log five warnings on
+          every normal scan.  Here a close that completes normally returns
+          without pulsing again and without logging anything.
 
         Raising is safe here: ``fly_scan()`` calls ``end_scan()`` inside a
         try/except that falls back to ``_end_scan_after_failure()``, which
@@ -935,23 +951,33 @@ class TomoScan19BM(TomoScanPSO):
             If the timeout expires with the shutter still open.
         """
         start_time = time.time()
-        elapsed_time = 0
+        next_retry = SHUTTER_RETRY
         while True:
+            elapsed_time = time.time() - start_time
             if self.epics_pvs['ShutterStatus'].get() == SHUTTER_BLOCKED:
                 log.info('shutter is closed in %f s', elapsed_time)
                 return
-            value = self.epics_pvs['CloseShutterValue'].get()
-            time.sleep(1.0)
-            elapsed_time = time.time() - start_time
-            # WARNING, not DEBUG: a close that needs retries is the signature
-            # of the failure above, and it left no trace in the log at all.
-            log.warning('waiting on shutter to close: %f s', elapsed_time)
-            self.epics_pvs['CloseShutter'].put(value, wait=True)
             if 0 < timeout <= elapsed_time:
                 log.error('shutter did not close within %s s -- the beam may '
                           'still be on the sample.  Close it by hand from the '
                           'control screen.', timeout)
                 raise ScanAbortError
+            # Re-pulse on its own, slower clock.  The caller has already sent
+            # one close; the shutter needs about 5 s of travel before the
+            # status can read blocked, so pulsing faster than that only adds
+            # traffic and noise to a close that was never in trouble.
+            #
+            # WARNING, not DEBUG, and only here: reaching this point means the
+            # first close did not take, which is the failure that went
+            # unnoticed for 23 minutes.  A healthy close returns above without
+            # logging anything.
+            if elapsed_time >= next_retry:
+                log.warning('waiting on shutter to close: %f s, re-sending',
+                            elapsed_time)
+                self.epics_pvs['CloseShutter'].put(
+                    self.epics_pvs['CloseShutterValue'].get(), wait=True)
+                next_retry += SHUTTER_RETRY
+            time.sleep(SHUTTER_POLL)
 
     def wait_frontend_shutter_open(self, timeout=-1):
         """Waits for the front-end shutter to open, retrying the open command.
