@@ -1557,6 +1557,63 @@ class TomoScan19BM(TomoScanPSO):
             if timeout > 0 and elapsed_time >= timeout:
                 raise CameraTimeoutError()
 
+    def program_PSO(self):
+        """Guarantee the pre-positioning move runs at max speed, and log it.
+
+        ``tomoscan_pso.begin_scan()`` sets the stage to the slow fly-scan
+        speed two lines before calling this::
+
+            self.epics_pvs['RotationSpeed'].put(self.motor_speed)   # async
+            ...
+            self.program_PSO()
+                RotationSpeed.put(self.max_rotation_speed)          # async
+                Rotation.put(rotation_start_new, wait=True, timeout=600)
+
+        Both speed writes are asynchronous and the move is commanded
+        immediately after the second one.  If that second put has not been
+        processed when the move starts, the move runs at the fly-scan speed
+        set two lines earlier -- tens of times slower than max -- and a long
+        rewind cannot finish inside the 600 s timeout.  The scan then aborts
+        with "Rotation stage did not reach the scan start position" having
+        written nothing.
+
+        This is not the same race ``_restore_rotation_max_speed()`` closes.
+        That one is about the *previous* scan's speed restore still being in
+        flight; this one re-applies the slow speed inside the current scan,
+        so restoring it at the end of the previous scan cannot help.
+
+        Observed 2026-12-10 01:33 on mouse_brain2_hr_L08_r2_s1: the move
+        covered about 295 deg in the 600 s before timing out, roughly
+        0.49 deg/s, and the retry took 109 s for the remaining 64.76 deg,
+        roughly 0.59 deg/s.  ``.VMAX`` is 20 deg/s, so both are some
+        thirty-five times slow and sit in fly-scan territory -- ``.VELO``
+        read 0.74 deg/s during a scan the following day.  ``.MSTA`` showed
+        no PROBLEM, SLIP_STALL or COMM_ERR bit, and ``.LVIO`` was 0: the
+        stage was healthy and was simply told to move slowly.  The same
+        failure hit L5_r2 and L5_r3 on 2026-11-19.
+
+        Setting the speed synchronously here closes it.  The base class's
+        own async put a moment later writes the same value and is a no-op.
+        Done as an override rather than a fix in ``tomoscan_pso.py``,
+        because that file is shared with 2-BM and 32-ID.
+
+        The three log lines exist because none of this was recoverable from
+        the log afterwards -- the speed was never recorded, so the diagnosis
+        had to be reconstructed from arrival times.  Next occurrence should
+        name itself.
+        """
+        speed_pv = self.epics_pvs['RotationSpeed']
+        before = speed_pv.get()
+        self._restore_rotation_max_speed()
+        armed = speed_pv.get()
+        log.info('pre-positioning rotation speed: %s -> %s deg/s (max %s)',
+                 before, armed, getattr(self, 'max_rotation_speed', None))
+
+        start = time.time()
+        super().program_PSO()
+        log.info('program_PSO finished in %.1f s, rotation speed now %s deg/s',
+                 time.time() - start, speed_pv.get())
+
     def _restore_rotation_max_speed(self):
         """Synchronously put the rotation stage speed back to max.
 
