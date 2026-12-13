@@ -605,6 +605,32 @@ class TomoScan19BM(TomoScanPSO):
                 self.set_camera_selected()
                 return
 
+            # Check the destination answers BEFORE anything moves.
+            #
+            # Without this, selecting a camera whose IOC is down did real
+            # damage on 2026-12-12: Optics X and Y drove to the dead
+            # camera's preset, the optics metadata was swapped to its set,
+            # the prefixes were repointed at it, and only then did the
+            # switch fail -- in copy_file_path_exists(), putting a None read
+            # from the dead file plugin into FilePathExists:
+            #
+            #   TypeError: int() argument must be ... not 'NoneType'
+            #
+            # That left the stages parked at a camera that cannot take
+            # data, tomoscan pointed at it, and the live metadata
+            # describing it.  Everything downstream of here assumes the
+            # camera is there, so the check belongs here, before the first
+            # move, rather than as a repair afterwards.
+            if not self.camera_answers(new_camera):
+                log.error('camera %d (%s) does not answer: '
+                          '%scam1:Manufacturer_RBV did not connect.  Its IOC '
+                          'is down, or the camera itself is not responding.  '
+                          'NOT switching -- the optics have not moved and '
+                          '%s is still in use.',
+                          select, new_camera, new_camera, old_camera)
+                self.set_camera_selected()
+                return
+
             log.info('switching to camera %d: %s, file plugin %s',
                      select, new_camera, new_plugin)
 
