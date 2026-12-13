@@ -2143,6 +2143,32 @@ class TomoScan19BM(TomoScanPSO):
             self._restore_rotation_max_speed()
 
 
+    def save_configuration(self, file_name):
+        """Do not write a .config file next to the data.
+
+        ``TomoScanPSO.end_scan()`` writes ``<data file>.config``, a JSON dump
+        of every config PV.  19-BM does not want it, and nothing reads it:
+        ``load_configuration()`` exists in the base class but has no caller
+        anywhere in tomoscan, so the files were write-only.
+
+        Of the 92 keys it held, the ones that matter are already in the HDF5
+        file through the NDAttributes -- including the experimenter name,
+        institution, e-mail and badge.  The rest is IOC plumbing (PV names,
+        the per-camera presets, directory roots) that is recoverable from the
+        IOC itself and does not belong beside the data.
+
+        Overridden here rather than removed from ``tomoscan_pso.py`` so the
+        other stations that inherit TomoScanPSO keep their .config files.
+
+        Parameters
+        ----------
+        file_name : str
+            The path the base class would have written.  Logged, not created.
+        """
+        log.info('not writing %s (19-BM keeps its metadata in the HDF5 file)',
+                 file_name)
+
+
     def _metadata_plan(self):
         """Parse the two XML files into a list of datasets to write.
 
