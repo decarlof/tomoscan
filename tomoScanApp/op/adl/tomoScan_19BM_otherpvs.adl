@@ -8,7 +8,7 @@ display {
 		x=1079
 		y=172
 		width=640
-		height=285
+		height=515
 	}
 	clr=14
 	bclr=4
@@ -365,6 +365,326 @@ text {
 	}
 	control {
 		chan="$(P)$(R)CameraMotorYPVName"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+rectangle {
+	object {
+		x=0
+		y=295
+		width=640
+		height=25
+	}
+	"basic attribute" {
+		clr=2
+	}
+}
+text {
+	object {
+		x=0
+		y=294
+		width=640
+		height=20
+	}
+	"basic attribute" {
+		clr=54
+	}
+	textix="Saved optics metadata, loaded on camera switch"
+	align="horiz. centered"
+}
+text {
+	object {
+		x=254
+		y=325
+		width=185
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="ORCA (slot 0)"
+	align="horiz. centered"
+}
+text {
+	object {
+		x=444
+		y=325
+		width=185
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Vieworks (slot 1)"
+	align="horiz. centered"
+}
+text {
+	object {
+		x=19
+		y=350
+		width=230
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Scintillator type"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=254
+		y=350
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ScintillatorType0"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+"text entry" {
+	object {
+		x=444
+		y=350
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ScintillatorType1"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+text {
+	object {
+		x=19
+		y=375
+		width=230
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Scintillator thickness"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=254
+		y=375
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ScintillatorThickness0"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+"text entry" {
+	object {
+		x=444
+		y=375
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ScintillatorThickness1"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+text {
+	object {
+		x=19
+		y=400
+		width=230
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Image pixel size (um)"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=254
+		y=400
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ImagePixelSize0"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+"text entry" {
+	object {
+		x=444
+		y=400
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)ImagePixelSize1"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+text {
+	object {
+		x=19
+		y=425
+		width=230
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Detector pixel size (um)"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=254
+		y=425
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)DetectorPixelSize0"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+"text entry" {
+	object {
+		x=444
+		y=425
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)DetectorPixelSize1"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+text {
+	object {
+		x=19
+		y=450
+		width=230
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Camera objective"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=254
+		y=450
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)CameraObjective0"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+"text entry" {
+	object {
+		x=444
+		y=450
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)CameraObjective1"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+text {
+	object {
+		x=19
+		y=475
+		width=230
+		height=20
+	}
+	"basic attribute" {
+		clr=14
+	}
+	textix="Camera tube length (mm)"
+	align="horiz. right"
+}
+"text entry" {
+	object {
+		x=254
+		y=475
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)CameraTubeLength0"
+		clr=14
+		bclr=51
+	}
+	format="string"
+	limits {
+	}
+}
+"text entry" {
+	object {
+		x=444
+		y=475
+		width=185
+		height=20
+	}
+	control {
+		chan="$(P)$(R)CameraTubeLength1"
 		clr=14
 		bclr=51
 	}
