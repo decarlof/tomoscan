@@ -37,6 +37,18 @@ from tomoscan import log
 EPSILON = .001
 CREDENTIALS_FILE_NAME = os.path.join(str(pathlib.Path.home()), '.webcam_credentials')
 
+# Seconds to wait for a PSS shutter to report the state we just asked for.
+# The 2-BM FES and B-station shutters actuate in well under a second, so this
+# is generous; it only ever elapses if PSS refused the request or the drive is
+# stuck, both of which the operator needs to know about.
+SHUTTER_TIMEOUT = 10.0
+
+
+class ShutterError(Exception):
+    """Raised when a shutter does not reach the commanded state within
+    ``SHUTTER_TIMEOUT``, i.e. the caput was accepted but the hardware did not
+    follow."""
+
 
 class TomoScan2BM(TomoScanHelical):
     """Derived class used for tomography scanning with EPICS at APS beamline 2-BM
@@ -64,6 +76,19 @@ class TomoScan2BM(TomoScanHelical):
 
         # Enable auto-increment on file writer
         self.epics_pvs['FPAutoIncrement'].put('Yes')
+
+        # Tracks what open_shutter()/close_shutter() last did, so that a shutter
+        # that is already in the wanted state is not driven again.  Each of those
+        # calls costs a 2 s settle, which is dead time on every scan of a series.
+        # None means "unknown", so the first call of a session always acts.
+        self.shutter_is_open = None
+
+        # Resolved on first use by shutter_status_pv().  False means "not looked
+        # up yet", None means "looked up, no readback available".  This lives on
+        # the instance and NOT in self.epics_pvs because reinit_camera() rebuilds
+        # that dict from config_pvs/control_pvs on every mctOptics camera switch,
+        # which would silently drop the entry.
+        self._shutter_status_pv = False
 
         # # Set standard file template on file writer
         # self.epics_pvs['FPFileTemplate'].put("%s%s_%3.3d.h5", wait=True)
@@ -274,6 +299,171 @@ class TomoScan2BM(TomoScanHelical):
             time.sleep(1)
             self.check_pvs_connected()
 
+    def shutter_status_pv(self):
+        """Status readback for the shutter driven by open_shutter()/close_shutter().
+
+        There is no fast shutter at 2-BM: the ``OpenFastShutter`` and
+        ``CloseFastShutter`` PVs are wired to the B-station PSS shutter
+        (``S02BM-PSS:SBS:{Open,Close}EPICSC``), whose readback is
+        ``S02BM-PSS:SBS:BeamBlockingM``.  No ``FastShutterStatusPVName`` record
+        exists to configure that, so derive it from the drive PV name.
+        Resolved on first use and cached on the instance.
+
+        Returns
+        -------
+        epics.PV or None
+            The connected status PV, or None if it could not be resolved, in
+            which case the callers fall back to their historical fixed sleep.
+        """
+        if self._shutter_status_pv is not False:
+            return self._shutter_status_pv
+
+        self._shutter_status_pv = None     # remember that we have now looked
+
+        drive_pv = self.epics_pvs.get('CloseFastShutter')
+        pvname = getattr(drive_pv, 'pvname', None)
+        if not pvname or ':' not in pvname:
+            log.warning('no B-station shutter status PV; '
+                        'open/close will not be verified')
+            return None
+
+        # wait_for_connection(), not connect(): the latter returns False here
+        # even for PVs that are perfectly readable.
+        derived = PV(pvname.rsplit(':', 1)[0] + ':BeamBlockingM')
+        if not derived.wait_for_connection(timeout=3):
+            log.warning('shutter status PV %s did not connect; '
+                        'open/close will not be verified', derived.pvname)
+            return None
+
+        log.info('B-station shutter status PV: %s', derived.pvname)
+        self._shutter_status_pv = derived
+        return derived
+
+    def already_in_state(self, wanted, wanted_str):
+        """Decides whether open_shutter()/close_shutter() can skip driving the shutter.
+
+        Driving the shutter costs seconds of dead time on every scan of a
+        series, so a shutter that is already where we want it is left alone.
+        The decision is made from the ``BeamBlockingM`` readback whenever it is
+        available, NOT from the ``shutter_is_open`` flag: the flag only records
+        what tomoscan last commanded, and anything else that moves the shutter
+        (the operator, PSS, an FES open) leaves it stale.  A stale flag made
+        close_shutter() return without doing anything and darks were then
+        collected with the shutter open.
+
+        The flag is still used as the fallback when there is no readback, which
+        is the old behaviour and the best that can be done blind.
+
+        Parameters
+        ----------
+        wanted : int
+            1 for closed (blocking), 0 for open.
+        wanted_str : str
+            'closed' or 'open', for the log message.
+
+        Returns
+        -------
+        bool
+            True if the shutter is already in the wanted state and the caller
+            should return without driving it.
+        """
+        # believed_in_state is None while the remembered state is unknown, so
+        # the first call of a session always drives the shutter.
+        if self.shutter_is_open is None:
+            believed_in_state = None
+        else:
+            believed_in_state = (self.shutter_is_open != bool(wanted))
+
+        status_pv = self.shutter_status_pv()
+        if status_pv is None:
+            # No readback: fall back to the remembered state.
+            if believed_in_state:
+                log.info('shutter believed already %s, not driving it again', wanted_str)
+                return True
+            return False
+
+        status = status_pv.get()
+        if status == wanted:
+            log.info('B-station shutter already %s (readback), not driving it again',
+                     wanted_str)
+            self.shutter_is_open = not wanted
+            return True
+
+        # Readback disagrees with what we last commanded: say so, because it
+        # means something outside tomoscan moved the shutter.
+        if believed_in_state:
+            log.warning('shutter was believed %s but readback says otherwise '
+                        '(%s = %s); driving it', wanted_str, status_pv.pvname,
+                        status_pv.get(as_string=True))
+        return False
+
+    def verify_shutter(self, status_pv, wanted, label, drive_pv=None, drive_value=None,
+                       timeout=SHUTTER_TIMEOUT):
+        """Polls a PSS BeamBlocking status PV until the shutter really reached ``wanted``.
+
+        A caput to ``Open``/``CloseEPICSC`` is only a *request*: PSS can refuse
+        it and the drive can stall, so the commanded state must be read back
+        rather than assumed.  ``BeamBlockingM`` reads 1 (ON) when the shutter is
+        blocking, i.e. closed, and 0 (OFF) when it is open.
+
+        Parameters
+        ----------
+        status_pv : epics.PV
+            BeamBlocking status PV to poll.
+        wanted : int
+            1 to wait for closed (blocking), 0 to wait for open.
+        label : str
+            Shutter name, used in the log messages.
+        drive_pv : epics.PV, optional
+            If given, the open/close caput is retried once per second while
+            waiting, in case the first one was dropped.
+        drive_value : str, optional
+            Value to write on each retry of ``drive_pv``.
+        timeout : float
+            Seconds to wait before giving up.
+
+        Raises
+        ------
+        ShutterError
+            If the shutter has not reached ``wanted`` within ``timeout``.
+        ScanAbortError
+            If ``abort_scan()`` is called while waiting.
+        """
+        wanted_str = 'closed' if wanted else 'open'
+        # Only treat a dropped scan_is_running as an abort if a scan was
+        # actually running when we were called; these methods are also used
+        # interactively and during end_scan() teardown.
+        scan_was_running = self.scan_is_running
+        start_time = time.time()
+        last_retry = start_time
+
+        while True:
+            if status_pv.get() == wanted:
+                log.info('%s confirmed %s in %.2f s', label, wanted_str,
+                         time.time() - start_time)
+                return
+
+            if scan_was_running and not self.scan_is_running:
+                raise ScanAbortError
+
+            elapsed = time.time() - start_time
+            if elapsed >= timeout:
+                log.error('  *** ERROR: %s did NOT report %s after %.1f s '
+                          '(%s = %s) ***', label, wanted_str, elapsed,
+                          status_pv.pvname, status_pv.get(as_string=True))
+                raise ShutterError('%s failed to %s' %
+                                   (label, 'close' if wanted else 'open'))
+
+            # Retry the caput at 1 Hz rather than on every poll, so a refused
+            # request is not hammered at PSS.
+            if drive_pv is not None and (time.time() - last_retry) >= 1.0:
+                log.warning('%s not %s after %.1f s; retrying %s',
+                            label, wanted_str, elapsed, drive_pv.pvname)
+                drive_pv.put(drive_value, wait=True)
+                last_retry = time.time()
+
+            time.sleep(0.1)
+
     def open_frontend_shutter(self):
         """Opens the shutters to collect flat fields or projections.
 
@@ -303,17 +493,41 @@ class TomoScan2BM(TomoScanHelical):
 
         This does the following:
 
-        - Opens the 2-BM fast shutter.
+        - Opens the shutter on the ``OpenFastShutter`` PV.  Despite the name
+          there is no fast shutter at 2-BM; that PV is wired to the B-station
+          PSS shutter.
+
+        - Waits for its status PV to confirm the shutter is really open, so a
+          refused or dropped caput cannot be mistaken for beam on the sample.
+
+        Raises
+        ------
+        ShutterError
+            If the shutter does not report open within ``SHUTTER_TIMEOUT``.
         """
+
+        if self.already_in_state(0, 'open'):
+            return
 
         # Open 2-BM fast shutter
         if not self.epics_pvs['OpenFastShutter'] is None:
             pv = self.epics_pvs['OpenFastShutter']
             value = self.epics_pvs['OpenFastShutterValue'].get(as_string=True)
             log.info('open fast shutter: %s, value: %s', pv, value)
+            # State is unknown from the caput until the readback confirms it;
+            # if verify_shutter() raises, the flag stays None so the next call
+            # drives the shutter again rather than trusting a stale True.
+            self.shutter_is_open = None
             self.epics_pvs['OpenFastShutter'].put(value, wait=True)
-            log.warning("Wait 2s  - Temporarily while there is no fast shutter at 2bmb ")
-            time.sleep(2)
+            status_pv = self.shutter_status_pv()
+            if status_pv is None:
+                log.warning("Wait 2s  - no shutter status PV, open not verified")
+                time.sleep(2)
+            else:
+                self.verify_shutter(status_pv, 0, 'B-station shutter',
+                                    drive_pv=self.epics_pvs['OpenFastShutter'],
+                                    drive_value=value)
+            self.shutter_is_open = True
 
     def close_frontend_shutter(self):
         """Closes the shutters to collect dark fields.
@@ -321,6 +535,15 @@ class TomoScan2BM(TomoScanHelical):
 
         - Closes the 2-BM front-end shutter.
 
+        - Waits for ``ShutterStatus`` to confirm it, retrying the caput, and
+          raises if it never reports closed.  The previous ``wait_pv`` call
+          here used the default ``timeout=-1`` (wait forever) and discarded
+          the return value, so a shutter that never closed hung silently.
+
+        Raises
+        ------
+        ShutterError
+            If the shutter does not report closed within ``SHUTTER_TIMEOUT``.
         """
         if self.epics_pvs['Testing'].get():
             log.warning('In testing mode, so not opening shutters.')
@@ -333,7 +556,10 @@ class TomoScan2BM(TomoScanHelical):
                 log.info('shutter status: %s', status)
                 log.info('close shutter: %s, value: %s', pv, value)
                 self.epics_pvs['CloseShutter'].put(value, wait=True)
-                self.wait_pv(self.epics_pvs['ShutterStatus'], 1)  # ON = blocking = beam off
+                # ON = blocking = beam off
+                self.verify_shutter(self.epics_pvs['ShutterStatus'], 1, 'front-end shutter',
+                                    drive_pv=self.epics_pvs['CloseShutter'],
+                                    drive_value=value)
                 status = self.epics_pvs['ShutterStatus'].get(as_string=True)
                 log.info('shutter status: %s', status)
 
@@ -341,17 +567,39 @@ class TomoScan2BM(TomoScanHelical):
         """Closes the shutters to collect dark fields.
         This does the following:
 
-        - Closes the 2-BM fast shutter.
+        - Closes the shutter on the ``CloseFastShutter`` PV.  Despite the name
+          there is no fast shutter at 2-BM; that PV is wired to the B-station
+          PSS shutter.
+
+        - Waits for its status PV to confirm the shutter is really closed.
+          This matters most for dark fields: a caput that PSS refused would
+          otherwise be silently accepted and the darks collected with beam.
+
+        Raises
+        ------
+        ShutterError
+            If the shutter does not report closed within ``SHUTTER_TIMEOUT``.
         """
+
+        if self.already_in_state(1, 'closed'):
+            return
 
         # Close 2-BM fast shutter
         if not self.epics_pvs['CloseFastShutter'] is None:
             pv = self.epics_pvs['CloseFastShutter']
             value = self.epics_pvs['CloseFastShutterValue'].get(as_string=True)
             log.info('close fast shutter: %s, value: %s', pv, value)
+            self.shutter_is_open = None
             self.epics_pvs['CloseFastShutter'].put(value, wait=True)
-            log.warning("Wait 2s  - Temporarily while there is no fast shutter at 2bmb ")
-            time.sleep(2)
+            status_pv = self.shutter_status_pv()
+            if status_pv is None:
+                log.warning("Wait 2s  - no shutter status PV, close not verified")
+                time.sleep(2)
+            else:
+                self.verify_shutter(status_pv, 1, 'B-station shutter',
+                                    drive_pv=self.epics_pvs['CloseFastShutter'],
+                                    drive_value=value)
+            self.shutter_is_open = False
 
     def set_trigger_mode(self, trigger_mode, num_images):
         """Sets the trigger mode SIS3820 and the camera.
@@ -525,8 +773,18 @@ class TomoScan2BM(TomoScanHelical):
             self.epics_pvs['RotationSet'].put('Set', wait=True)
             self.epics_pvs['Rotation'].put(current_angle, wait=True)
             self.epics_pvs['RotationSet'].put('Use', wait=True)
-        # Close shutter
-        self.close_shutter()
+        # Close shutter, but only if the user asked for it.  Closing it after
+        # every scan of a series costs 2 s here plus 2 s re-opening it at the
+        # start of the next scan.  AutoCloseShutter is also honoured by the base
+        # class end_scan(), which is a no-op once we have closed it here.
+        if self.epics_pvs['AutoCloseShutter'].get():
+            # A shutter that refuses to close must be loud, but it must not
+            # abort the rest of the teardown below (file plugin stop, theta,
+            # data transfer) and lose the data we just collected.
+            try:
+                self.close_shutter()
+            except ShutterError as error:
+                log.error('end_scan: %s; continuing teardown, CHECK THE SHUTTER', error)
 
         # Stop the file plugin
         self.epics_pvs['FPCapture'].put('Done')
@@ -534,6 +792,10 @@ class TomoScan2BM(TomoScanHelical):
         # Add theta in the hdf file
         self.add_theta()
 
+        # Grabbing one frame off the MJPEG stream costs ~0.6-0.9 s of dead time
+        # at the end of every scan.  That is the known price of having the hutch
+        # view on the tomolog slide; do the grab in a background thread if the
+        # dead time ever matters more than the picture.
         try:
             log.info('Adding a frame from the IP camera')
 
@@ -541,17 +803,7 @@ class TomoScan2BM(TomoScanHelical):
                 for line in file:
                     username, password = line.strip().split('|')
 
-
             ret, frame = cv2.VideoCapture('http://' + username +':' + password + '@10.54.113.162/cgi-bin/mjpeg?stream=1').read()
-            #station A
-            # NetBooter = NetBooter_Control(mode='telnet',id=self.access_dic['pdu_username'],password=self.access_dic['pdu_password'],ip=self.access_dic['pdu_ip_address'])
-            # NetBooter.power_on(1)
-            # log.info('wait 10 sec while the web camera has focused')
-            # time.sleep(10)
-            # ret, frame = cv2.VideoCapture('http://remotecam02bma:Cam-02-bm-a@164.54.113.137/cgi-bin/mjpeg?stream=1').read()# we should hide the password
-            #ret, frame = cv2.VideoCapture('http://' + self.access_dic['webcam_username'] +':' + self.access_dic['webcam_password'] + '@' + self.access_dic['webcam_ip_address'] + '/cgi-bin/mjpeg?stream=1').read()
-            # NetBooter.power_off(1)
-
 
             if ret==True:
                 full_file_name = self.epics_pvs['FPFullFileName'].get(as_string=True)
@@ -563,6 +815,15 @@ class TomoScan2BM(TomoScanHelical):
         except:
             log.error('Failed to add the web camera frame to the scan file')
             traceback.print_exc(file=sys.stdout)
+
+            # station A
+            # NetBooter = NetBooter_Control(mode='telnet',id=self.access_dic['pdu_username'],password=self.access_dic['pdu_password'],ip=self.access_dic['pdu_ip_address'])
+            # NetBooter.power_on(1)
+            # log.info('wait 10 sec while the web camera has focused')
+            # time.sleep(10)
+            # ret, frame = cv2.VideoCapture('http://remotecam02bma:Cam-02-bm-a@164.54.113.137/cgi-bin/mjpeg?stream=1').read()# we should hide the password
+            # ret, frame = cv2.VideoCapture('http://' + self.access_dic['webcam_username'] +':' + self.access_dic['webcam_password'] + '@' + self.access_dic['webcam_ip_address'] + '/cgi-bin/mjpeg?stream=1').read()
+            # NetBooter.power_off(1)
 
         try:
             # Copy raw data to data analysis computer
