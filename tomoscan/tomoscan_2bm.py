@@ -30,6 +30,7 @@ from epics import PV
 from pathlib import Path
 
 from tomoscan import data_management as dm
+from tomoscan.tomoscan import ScanAbortError, CameraTimeoutError
 from tomoscan.tomoscan_helical import TomoScanHelical
 from tomoscan import log
 
@@ -668,41 +669,94 @@ class TomoScan2BM(TomoScanHelical):
     def wait_frontend_shutter_open(self, timeout=-1):
         """Waits for the front end shutter to open, or for ``abort_scan()`` to be called.
 
-        While waiting this method periodically tries to open the shutter..
+        Beam-loss aware: if the BeamReady PV (configured to the FES FEEPSPermitM
+        PV at 2-BM) indicates the upstream permit has been revoked, the loop
+        stops retrying the open-caput (PSS would not act on it anyway) and
+        polls at a low rate while clearly logging that the mosaic is paused
+        waiting for beam.  When BeamReady returns to the expected value, the
+        loop resumes the normal 1 Hz open-and-check pattern and FES opens on
+        the next successful retry, so the mosaic self-resumes without operator
+        intervention.
 
         Parameters
         ----------
         timeout : float
-            The maximum number of seconds to wait before raising a ShutterTimeoutError exception.
+            Maximum number of seconds to wait before raising CameraTimeoutError.
+            Default -1 means wait indefinitely (needed for long beam outages).
 
         Raises
         ------
         ScanAbortError
-            If ``abort_scan()`` is called
-        ShutterTimeoutError
-            If the open shutter has not completed within timeout value.
+            If ``abort_scan()`` is called.
+        CameraTimeoutError
+            If a positive ``timeout`` is passed and it elapses before the
+            shutter opens.
         """
 
         start_time = time.time()
-        pv = self.epics_pvs['OpenShutter']
-        value = self.epics_pvs['OpenShutterValue'].get(as_string = True)
-        log.info('open shutter: %s, value: %s', pv, value)
-        elapsed_time = 0
+        open_pv        = self.epics_pvs['OpenShutter']
+        open_value_str = self.epics_pvs['OpenShutterValue'].get(as_string=True)
+        log.info('open shutter: %s, value: %s', open_pv, open_value_str)
+
+        # BeamReady is optional for forward compatibility with beamlines that
+        # do not configure it; if absent, fall back to the pre-existing retry
+        # behaviour (no beam-loss awareness).
+        beam_ready_pv  = self.epics_pvs.get('BeamReady')
+        beam_ready_val = None
+        if beam_ready_pv is not None and 'BeamReadyValue' in self.epics_pvs:
+            try:
+                beam_ready_val = self.epics_pvs['BeamReadyValue'].get()
+            except Exception:
+                beam_ready_val = None
+
+        BEAM_LOSS_POLL_S = 10.0   # when beam is lost, poll BeamReady every 10 s
+        NORMAL_POLL_S    = 1.0    # when beam is up, retry open-caput every 1 s
+        beam_was_lost    = False
+
         while True:
-            if self.epics_pvs['ShutterStatus'].get() == 0:  # OFF = not blocking = beam on
-                log.warning("Shutter is open in %f s", elapsed_time)
+            # Success: FES is actually open (ShutterStatus=0 = not blocking).
+            if self.epics_pvs['ShutterStatus'].get() == 0:
+                elapsed = time.time() - start_time
+                if beam_was_lost:
+                    log.warning('Beam is back; shutter opened after %.1f s total wait', elapsed)
+                else:
+                    log.warning('Shutter is open in %f s', elapsed)
                 return
+
+            # User abort: raise instead of sys.exit() so the fly_scan try/finally
+            # can still run end_scan() cleanup.
             if not self.scan_is_running:
-                exit()
-            value = self.epics_pvs['OpenShutterValue'].get()
-            time.sleep(1.0)
-            current_time = time.time()
-            elapsed_time = current_time - start_time
-            log.warning("Waiting on shutter to open: %f s", elapsed_time)
-            self.epics_pvs['OpenShutter'].put(value, wait=True)
-            if timeout > 0:
-                if elapsed_time >= timeout:
-                   exit()
+                raise ScanAbortError
+
+            # Decide whether we're waiting on shutter (beam up) or beam (beam lost).
+            beam_ok = True
+            if beam_ready_pv is not None and beam_ready_val is not None:
+                try:
+                    beam_ok = (beam_ready_pv.get() == beam_ready_val)
+                except Exception:
+                    beam_ok = True   # treat unreadable BeamReady as "unknown, assume OK"
+
+            if beam_ok:
+                # Normal path: retry the open-caput, poll at 1 Hz.
+                if beam_was_lost:
+                    log.warning('BeamReady returned to ready value; resuming shutter opens')
+                    beam_was_lost = False
+                self.epics_pvs['OpenShutter'].put(open_value_str, wait=True)
+                time.sleep(NORMAL_POLL_S)
+                elapsed = time.time() - start_time
+                log.warning('Waiting on shutter to open: %.1f s', elapsed)
+            else:
+                # Beam lost: do NOT hammer the open-caput. PSS will not act on
+                # it anyway while the permit is revoked. Just wait.
+                if not beam_was_lost:
+                    log.warning('Beam lost (BeamReady=%s); scan paused waiting for beam to return',
+                                beam_ready_pv.get(as_string=True))
+                    beam_was_lost = True
+                time.sleep(BEAM_LOSS_POLL_S)
+                elapsed = time.time() - start_time
+
+            if timeout > 0 and elapsed >= timeout:
+                raise CameraTimeoutError
 
 class NetBooter_Control:
     '''
