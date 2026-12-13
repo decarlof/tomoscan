@@ -36,15 +36,19 @@ MOTOR_TIMEOUT = 300
 # motion estimate.  See wait_frontend_shutter_close() for why it is finite.
 SHUTTER_TIMEOUT = 60
 
-# How often the shutter status is polled while waiting for it to close, and
-# how often the close command is re-issued if it has not.  These are separate
-# on purpose.  A healthy close takes about 5 s of real shutter travel, so a
-# retry cadence of 1 s -- which is what the open path uses -- would re-pulse
-# the shutter five times and log five warnings on every normal scan.  Polling
-# often and re-pulsing rarely keeps the normal case silent and still recovers
-# a dropped pulse well inside SHUTTER_TIMEOUT.
+# How often the shutter status is polled, and how often the open or close
+# command is re-issued if it has not taken.  Separate on purpose, and the
+# retry is deliberately slower than the shutter itself.
+#
+# Measured on 19-BM over 2026-12-11/12: a real open takes 3 to 5 s, a real
+# close 5.6 s on average with 310 of 319 between 5 and 7 s.  Anything retried
+# faster than that fires on healthy actuations -- a 5 s retry still hit 315 of
+# 319 closes, and the 1 s retry the open path inherited produced 667 warnings
+# for 446 opens.  At 10 s a normal actuation re-drives nothing and logs
+# nothing, and a dropped command is still recovered well inside
+# SHUTTER_TIMEOUT.
 SHUTTER_POLL = 0.2
-SHUTTER_RETRY = 5.0
+SHUTTER_RETRY = 10.0
 
 # The stages a camera change moves, in the order they are moved.  X selects
 # the camera; Y re-centres the new one on the same spot so the field of view
@@ -189,6 +193,22 @@ ORCA_PV_ALIASES = {
 # same convention 2-BM-B uses with S02BM-PSS:SBS:BeamBlockingM.  Getting this
 # backwards does not fail loudly: the scan simply waits out its timeout with
 # the shutter already in the state it asked for.
+class ShutterError(ScanAbortError):
+    """Raised when the shutter does not reach the commanded state in time.
+
+    The caput was accepted but the hardware did not follow -- a PSS refusal or
+    a stalled drive, not an operator abort.  19-BM previously raised plain
+    ScanAbortError here, so a stuck shutter and someone pressing Abort were
+    indistinguishable in the log.
+
+    Subclasses ScanAbortError rather than Exception, which is where this
+    differs from 2-BM.  fly_scan() already catches ScanAbortError, so every
+    existing handler keeps working and the scan thread cannot die on an
+    unhandled exception; the specific cause is already logged by
+    verify_shutter() before this is raised.
+    """
+
+
 SHUTTER_BLOCKED = 1      # beam off, shutter closed
 SHUTTER_NOT_BLOCKED = 0  # beam on, shutter open
 
@@ -862,6 +882,107 @@ class TomoScan19BM(TomoScanPSO):
                     break
         return count
 
+    def verify_shutter(self, wanted, drive_pv, drive_value, label,
+                       timeout=SHUTTER_TIMEOUT, keep_trying_on_abort=False):
+        """Poll ShutterStatus until the shutter really reached ``wanted``.
+
+        A caput to Open/CloseEPICSC is only a *request*: PSS can refuse it and
+        the drive can stall, so the commanded state has to be read back rather
+        than assumed.  ``BeamBlockingM`` reads SHUTTER_BLOCKED (1) when the
+        shutter is blocking, i.e. closed, and SHUTTER_NOT_BLOCKED (0) when it
+        is open -- the inverse of the ..._OPEN_PL records used at 32-ID-C, so
+        this cannot compare the status against the command value.
+
+        One function for both directions, which is the point of it.  19-BM has
+        a single shutter, the front-end FES, but until now its open and close
+        waits were separate functions, and they drifted: the close was given a
+        retry and a timeout on 2026-12-09 after a missed pulse left the beam on
+        the sample for 23 minutes, while the open kept ``timeout=-1`` and would
+        have hung forever in the same situation.  Two implementations of one
+        shutter's logic is the defect; the missing timeout was the symptom.
+
+        Measured on 19-BM over 2026-12-11/12: a real open takes 3 to 5 s and a
+        real close 5.6 s on average, 310 of 319 falling between 5 and 7 s.
+        SHUTTER_RETRY is set past both so a healthy actuation re-drives nothing
+        and logs nothing.  An earlier 5 s retry still fired on 315 of 319
+        closes, and the 1 s retry the open path inherited produced 667 warnings
+        for 446 opens.  This follows 2-BM's ``verify_shutter`` (25d79ac), but
+        not its 1 s retry and 10 s timeout, which suit a shutter confirming in
+        well under a second.
+
+        Parameters
+        ----------
+        wanted : int
+            ``SHUTTER_BLOCKED`` to wait for closed, ``SHUTTER_NOT_BLOCKED``
+            for open.
+        drive_pv : epics.PV
+            The Open/Close command PV, re-driven every ``SHUTTER_RETRY``.
+        drive_value
+            Value written on each re-drive.
+        label : str
+            Used in the log lines, e.g. "shutter is closed in 5.6 s".
+        timeout : float
+            Seconds before giving up.  Negative waits forever, which nothing
+            here does any more.
+        keep_trying_on_abort : bool
+            If True, an aborted scan does not stop the wait.  Set for closing
+            and not for opening: giving up on opening is harmless, but a
+            shutter left open is the unsafe state, so an abort is a reason to
+            keep closing rather than to stop.
+
+        Raises
+        ------
+        ShutterError
+            If the shutter has not reached ``wanted`` within ``timeout``.
+        ScanAbortError
+            If the scan is aborted while waiting, unless
+            ``keep_trying_on_abort``.
+        """
+        # Only treat a dropped scan_is_running as an abort if a scan was
+        # actually running on entry: these are also called interactively from
+        # the server's python prompt and during end_scan() teardown, where
+        # scan_is_running is already False and aborting at once would mean
+        # never actuating the shutter at all.  Taken from 2-BM.
+        scan_was_running = self.scan_is_running
+        start_time = time.time()
+        next_retry = SHUTTER_RETRY
+        while True:
+            elapsed_time = time.time() - start_time
+            if self.epics_pvs['ShutterStatus'].get() == wanted:
+                log.info('%s in %f s', label, elapsed_time)
+                return
+
+            if (not keep_trying_on_abort and scan_was_running
+                    and not self.scan_is_running):
+                # ScanAbortError rather than exit(): in the scan thread exit()
+                # raises SystemExit, which kills the thread silently and leaves
+                # the server unable to start another scan.
+                raise ScanAbortError
+
+            if 0 < timeout <= elapsed_time:
+                log.error('%s did not happen within %s s (%s = %s). '
+                          'Actuate it by hand from the control screen.',
+                          label, timeout, self.epics_pvs['ShutterStatus'].pvname,
+                          self.epics_pvs['ShutterStatus'].get(as_string=True))
+                raise ShutterError(label)
+
+            # Re-drive on its own, slower clock.  The caller has already sent
+            # one command and the shutter needs seconds of real travel, so
+            # driving faster than that only adds PSS traffic and log noise to
+            # an actuation that was never in trouble.
+            #
+            # WARNING, not DEBUG, and only here: reaching this point means the
+            # first command did not take, which is the failure that went
+            # unnoticed for 23 minutes.  A healthy actuation returns above
+            # without logging anything.
+            if elapsed_time >= next_retry:
+                log.warning('%s has not happened after %f s, re-sending',
+                            label, elapsed_time)
+                drive_pv.put(drive_value, wait=True)
+                next_retry += SHUTTER_RETRY
+
+            time.sleep(SHUTTER_POLL)
+
     def open_shutter(self):
         """Opens the front-end shutter to collect flat fields or projections.
 
@@ -887,7 +1008,7 @@ class TomoScan19BM(TomoScanPSO):
         """Closes the front-end shutter for dark fields and at end of scan.
 
         Waits for the status to read SHUTTER_BLOCKED rather than comparing it
-        against the command value; see the note on BeamBlockingM above.
+        against the command value; see the note in verify_shutter().
         """
         if self.epics_pvs['Testing'].get():
             log.warning('In testing mode, so not closing shutters.')
@@ -905,127 +1026,31 @@ class TomoScan19BM(TomoScanPSO):
             log.info('shutter status: %s', status)
 
     def wait_frontend_shutter_close(self, timeout=SHUTTER_TIMEOUT):
-        """Waits for the front-end shutter to close, retrying the close command.
+        """Waits for the front-end shutter to close.  See verify_shutter()."""
+        self.verify_shutter(SHUTTER_BLOCKED,
+                            self.epics_pvs['CloseShutter'],
+                            self.epics_pvs['CloseShutterValue'].get(),
+                            'shutter is closed',
+                            timeout=timeout,
+                            keep_trying_on_abort=True)
 
-        The mirror of ``wait_frontend_shutter_open()``, and it exists because
-        the two were not mirrored.  Closing used to issue one pulse and then
-        wait on ``ShutterStatus`` with no retry and no timeout -- and this
-        class's ``wait_pv()`` defaults to ``float('inf')``.  On 2026-12-09 a
-        single pulse was missed at the end of a scan and the server sat in
-        that wait for 23 minutes with the beam on the sample, logging nothing,
-        until the shutter closed on its own.  Every other close that day took
-        5 to 6 s.  This shutter routinely needs more than one pulse -- the
-        open path has retried from the start, which is why only the close
-        side ever hung.
-
-        Two deliberate differences from the open version:
-
-        - No ``scan_is_running`` check.  Opening should give up when the scan
-          is aborted; closing should not.  A closed shutter is the safe state,
-          so an abort is a reason to keep trying, not to stop.
-        - A finite default timeout.  Retrying forever would keep the server
-          blocked, which is how the 23 minutes passed unnoticed.  A shutter
-          still open after SHUTTER_TIMEOUT is a hardware or PSS problem that
-          needs a person, and the loud failure brings one sooner than silence
-          does.  The shutter can then be closed from mct_main.adl.
-        - Polling and retrying run on separate clocks, SHUTTER_POLL and
-          SHUTTER_RETRY, where the open path uses one 1 s loop for both.
-          A healthy close takes about 5 s of real travel, so a 1 s retry
-          would re-pulse the shutter five times and log five warnings on
-          every normal scan.  Here a close that completes normally returns
-          without pulsing again and without logging anything.
-
-        Raising is safe here: ``fly_scan()`` calls ``end_scan()`` inside a
-        try/except that falls back to ``_end_scan_after_failure()``, which
-        releases ``StartScan`` and ``scan_is_running`` and does not itself
-        touch the shutter.
-
-        Parameters
-        ----------
-        timeout : float
-            Maximum number of seconds to wait.  Negative means wait forever.
-
-        Raises
-        ------
-        ScanAbortError
-            If the timeout expires with the shutter still open.
-        """
-        start_time = time.time()
-        next_retry = SHUTTER_RETRY
-        while True:
-            elapsed_time = time.time() - start_time
-            if self.epics_pvs['ShutterStatus'].get() == SHUTTER_BLOCKED:
-                log.info('shutter is closed in %f s', elapsed_time)
-                return
-            if 0 < timeout <= elapsed_time:
-                log.error('shutter did not close within %s s -- the beam may '
-                          'still be on the sample.  Close it by hand from the '
-                          'control screen.', timeout)
-                raise ScanAbortError
-            # Re-pulse on its own, slower clock.  The caller has already sent
-            # one close; the shutter needs about 5 s of travel before the
-            # status can read blocked, so pulsing faster than that only adds
-            # traffic and noise to a close that was never in trouble.
-            #
-            # WARNING, not DEBUG, and only here: reaching this point means the
-            # first close did not take, which is the failure that went
-            # unnoticed for 23 minutes.  A healthy close returns above without
-            # logging anything.
-            if elapsed_time >= next_retry:
-                log.warning('waiting on shutter to close: %f s, re-sending',
-                            elapsed_time)
-                self.epics_pvs['CloseShutter'].put(
-                    self.epics_pvs['CloseShutterValue'].get(), wait=True)
-                next_retry += SHUTTER_RETRY
-            time.sleep(SHUTTER_POLL)
-
-    def wait_frontend_shutter_open(self, timeout=-1):
-        """Waits for the front-end shutter to open, retrying the open command.
+    def wait_frontend_shutter_open(self, timeout=SHUTTER_TIMEOUT):
+        """Waits for the front-end shutter to open.  See verify_shutter().
 
         Every beamline class defines its own copy of this -- it is not in the
         base class -- so ``open_shutter()`` above would raise AttributeError
         without it.
 
-        The wait is for ``ShutterStatus == SHUTTER_NOT_BLOCKED``.  Note this
-        cannot follow the 32-ID-C version, which waits for the status to equal
-        ``OpenShutterValue``: that works only where the readback is an
-        ``..._OPEN_PL`` record whose 1 means open.  Here the readback is
-        ``BeamBlockingM``, so 1 means the opposite and comparing against the
-        command value would wait for the shutter to close.
-
-        Parameters
-        ----------
-        timeout : float
-            Maximum number of seconds to wait.  Negative means wait forever.
-
-        Raises
-        ------
-        ScanAbortError
-            If ``abort_scan()`` is called, or the timeout expires.
+        The default was ``timeout=-1``, wait forever, and ``open_shutter()``
+        calls it with no argument, so a shutter that never opened hung the
+        scan thread indefinitely.  It is now bounded like the close.
         """
-        start_time = time.time()
-        pv = self.epics_pvs['OpenShutter']
-        value = self.epics_pvs['OpenShutterValue'].get(as_string=True)
-        log.info('open shutter: %s, value: %s', pv, value)
-        elapsed_time = 0
-        while True:
-            if self.epics_pvs['ShutterStatus'].get() == SHUTTER_NOT_BLOCKED:
-                log.info('shutter is open in %f s', elapsed_time)
-                return
-            # The other beamline classes call exit() here.  In the scan thread
-            # that raises SystemExit, which kills the thread silently and leaves
-            # the server unable to start another scan.  ScanAbortError is what
-            # the rest of this class raises and what fly_scan() already handles.
-            if not self.scan_is_running:
-                raise ScanAbortError
-            value = self.epics_pvs['OpenShutterValue'].get()
-            time.sleep(1.0)
-            elapsed_time = time.time() - start_time
-            log.warning('waiting on shutter to open: %f s', elapsed_time)
-            self.epics_pvs['OpenShutter'].put(value, wait=True)
-            if 0 < timeout <= elapsed_time:
-                log.error('shutter did not open within %s s', timeout)
-                raise ScanAbortError
+        self.verify_shutter(SHUTTER_NOT_BLOCKED,
+                            self.epics_pvs['OpenShutter'],
+                            self.epics_pvs['OpenShutterValue'].get(),
+                            'shutter is open',
+                            timeout=timeout)
+
 
     def wait_pv(self, epics_pv, wait_val, timeout=float('inf'), delta_t=0.01):
         """Poll ``epics_pv`` until it equals ``wait_val`` or ``timeout`` elapses.
