@@ -47,6 +47,11 @@ SHUTTER_TIMEOUT = 60
 # for 446 opens.  At 10 s a normal actuation re-drives nothing and logs
 # nothing, and a dropped command is still recovered well inside
 # SHUTTER_TIMEOUT.
+# Seconds each camera is given to answer during the startup preflight.  Long
+# enough for a CA search across the subnet, short enough not to stall a server
+# start when a camera really is down.
+CAMERA_PREFLIGHT_TIMEOUT = 3.0
+
 SHUTTER_POLL = 0.2
 SHUTTER_RETRY = 10.0
 
@@ -193,6 +198,16 @@ ORCA_PV_ALIASES = {
 # same convention 2-BM-B uses with S02BM-PSS:SBS:BeamBlockingM.  Getting this
 # backwards does not fail loudly: the scan simply waits out its timeout with
 # the shutter already in the state it asked for.
+class CameraNotAvailableError(RuntimeError):
+    """Raised at startup when the configured camera does not answer.
+
+    Replaces the AttributeError the base class produces at tomoscan.py:136,
+    which named neither the camera nor the PV.  Not a ScanAbortError: this
+    happens in __init__, before any scan exists, and nothing should catch it
+    -- the server must stop so the operator reads the instructions.
+    """
+
+
 class ShutterError(ScanAbortError):
     """Raised when the shutter does not reach the commanded state in time.
 
@@ -283,6 +298,9 @@ class TomoScan19BM(TomoScanPSO):
         # only adds handlers and opens the file in append mode, so calling it
         # here costs nothing and loses no history.
         log.setup_custom_logger("./tomoscan.log")
+
+        # Before the base class touches the camera -- see the method.
+        self.preflight_camera(macros)
 
         super().__init__(pv_files, macros)
 
@@ -1581,6 +1599,150 @@ class TomoScan19BM(TomoScanPSO):
                 raise CameraTimeoutError()
             if timeout > 0 and elapsed_time >= timeout:
                 raise CameraTimeoutError()
+
+    def camera_answers(self, cam_prefix, timeout=CAMERA_PREFLIGHT_TIMEOUT):
+        """True if the areaDetector IOC behind *cam_prefix* is alive.
+
+        Manufacturer_RBV is the cheapest proof that the IOC is up AND that
+        its driver connected to a camera: the record exists only if the IOC
+        loaded, and it is empty until the driver reads the device.
+
+        Used both at startup, before the base class reads the same PV, and
+        before a camera switch, so the two agree on what "available" means.
+        """
+        if not cam_prefix:
+            return False
+        pv = PV(cam_prefix + 'cam1:Manufacturer_RBV')
+        if not pv.wait_for_connection(timeout=timeout):
+            return False
+        return pv.get(as_string=True) not in (None, '')
+
+    def preflight_camera(self, macros, timeout=CAMERA_PREFLIGHT_TIMEOUT):
+        """Check the configured camera answers, and say what to do if not.
+
+        ``TomoScan.__init__()`` reads ``<camera>cam1:Manufacturer_RBV`` and
+        branches on the string without checking it, so a camera IOC that is
+        down produces::
+
+            AttributeError: 'NoneType' object has no attribute 'find'
+
+        at ``tomoscan.py:136``, naming neither the camera nor the PV.  On
+        2026-12-12 that was the only symptom of a Vieworks IOC that had
+        exited because its CoaXPress link was down, and finding the cause
+        took a PV-by-PV search.
+
+        Reading the PV here, before the base class touches it, turns that
+        into a named error that also says how to recover.  Recovery is worth
+        spelling out because it is not guessable: ``CameraPVPrefix`` is
+        autosaved, so the server comes back pointed at whichever camera was
+        last in use, and if that is the one that died the server cannot start
+        at all.  The ``Camera`` menu is no help -- it runs inside this server,
+        so it does not exist until the server starts.  The prefixes have to be
+        changed first, from the screen or with caput, which works because the
+        tomoscan IOC is a separate process and stays up.
+
+        This deliberately does NOT switch camera by itself.  Starting on a
+        camera nobody asked for is a surprise worth avoiding, and the manual
+        route is two fields on a screen.
+
+        Runs before ``super().__init__()``, so ``self.epics_pvs`` does not
+        exist yet and everything here is resolved from *macros* and fresh PV
+        objects.
+
+        Parameters
+        ----------
+        macros : dict
+            As passed to ``__init__``, e.g. ``{"$(P)": "19bm:",
+            "$(R)": "TomoScan:"}``.
+        timeout : float
+            Seconds allowed for the camera to answer.
+
+        Raises
+        ------
+        CameraNotAvailableError
+            If the configured camera does not answer.
+        """
+        prefix = (macros.get('$(P)', '') or '') + (macros.get('$(R)', '') or '')
+        if not prefix:
+            log.warning('no $(P)/$(R) macros, skipping the camera preflight')
+            return
+
+        current_pv = PV(prefix + 'CameraPVPrefix')
+        if not current_pv.wait_for_connection(timeout=timeout):
+            log.error('%sCameraPVPrefix does not answer -- is the tomoscan '
+                      'IOC running?  Skipping the camera preflight.', prefix)
+            return
+        current = current_pv.get(as_string=True)
+
+        if self.camera_answers(current, timeout):
+            log.info('camera %s answers (%s)', current,
+                     PV(current + 'cam1:Manufacturer_RBV').get(as_string=True))
+            return
+
+        # Find the other configured camera, so the instructions can name the
+        # exact strings to paste rather than leaving them to be looked up.
+        other_cam = other_plugin = None
+        for index in (0, 1):
+            cam = PV(prefix + 'Camera%dPVPrefix' % index).get(as_string=True)
+            if cam and cam != current:
+                other_cam = cam
+                other_plugin = PV(prefix
+                                  + 'FilePlugin%dPVPrefix' % index).get(as_string=True)
+                break
+
+        lines = [
+            '',
+            'The camera tomoscan is configured for does not answer:',
+            '    %scam1:Manufacturer_RBV did not connect in %s s' % (current, timeout),
+            '',
+            '1. Check the %s camera is working.' % current,
+            '   Its areaDetector IOC is probably not running, or it started',
+            '   and exited because the camera itself is not responding.',
+            '   Start it on factdetector and watch for errors before iocInit.',
+            '',
+        ]
+        if other_cam:
+            lines += [
+                '2. Or switch tomoscan to the other camera.  Do this with THIS',
+                '   server stopped -- the Camera menu cannot help, it runs',
+                '   inside this server.  The tomoscan IOC is separate and stays',
+                '   up, so its records can be set either way:',
+                '',
+                '     mct_main.adl -> TomoScan -> Epics PV Names, and set',
+                '         CameraPVPrefix       %s' % other_cam,
+                '         FilePluginPVPrefix   %s' % (other_plugin or '<the matching HDF1: prefix>'),
+                '',
+                '     or from a terminal:',
+                '         caput %sCameraPVPrefix     %s' % (prefix, other_cam),
+                '         caput %sFilePluginPVPrefix %s' % (prefix, other_plugin or '<...>'),
+                '',
+                '   Set BOTH -- a mismatched pair starts the server and then',
+                '   fails at the first scan.  Then start this server again.',
+                '',
+                '3. Then MOVE THE OPTICS.  Changing the prefixes repoints',
+                '   tomoscan but does not move anything, so the stages are',
+                '   still parked at the camera you switched away from and the',
+                '   new one is not in the beam.  Scans would run and produce',
+                '   nothing useful.',
+                '',
+                '   Check Optics X and Y against that camera\'s preset on the',
+                '   Camera panel.  If they do not match, the Camera menu will',
+                '   NOT fix it by itself -- re-selecting the camera already in',
+                '   use logs "already selected; optics not moved" and does',
+                '   nothing.  Select the OTHER camera and come back, or drive',
+                '   Optics X and Y by hand.',
+            ]
+        else:
+            lines += [
+                '2. No other camera is configured in Camera0PVPrefix /',
+                '   Camera1PVPrefix, so there is nothing to switch to.',
+            ]
+        for line in lines:
+            log.error(line)
+
+        raise CameraNotAvailableError(
+            '%s does not answer; see the instructions above' % current)
+
 
     def program_PSO(self):
         """Guarantee the pre-positioning move runs at max speed, and log it.
