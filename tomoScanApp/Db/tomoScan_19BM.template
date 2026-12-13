@@ -42,6 +42,14 @@ record(ao, "$(P)$(R)Energy")
     field(PINI, "YES")
 }
 
+# 19-BM has no monochromator: the beam is white, filtered by the two F3-30
+# banks (19bmSoft:m5, m6).  The correct value here is therefore always White,
+# never Mono.  Mono is kept as the zero state only so the stored integer keeps
+# its meaning across the ~50 autosave files in iocBoot/.../autosave; the live
+# value is set once with
+#     caput 19bm:TomoScan:EnergyMode White
+# and autosave carries it from then on.  If this IOC is ever stood up with no
+# .sav file at all it will come back as Mono and must be set again.
 record(mbbo, "$(P)$(R)EnergyMode")
 {
    field(ZRVL, "0")
