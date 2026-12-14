@@ -1,0 +1,16 @@
+3c3
+< 	name="/home/epics/support/tomoscan/tomoScanApp/op/adl/tomoScan.adl"
+---
+> 	name="/home/beams/FACTUSER/epics/synApps/support/tomoscan/tomoScanApp/op/adl/tomoScan_19BM_main.adl"
+1030c1030
+< 		width=100
+---
+> 		width=200
+1074c1074
+< 		width=100
+---
+> 		width=200
+1102c1102
+< 		width=100
+---
+> 		width=200
