@@ -30,12 +30,17 @@ EPSILON = .001
 
 # --- CODED aperture piezo constants ---
 # Two Piezosystem Jena NV200/D controllers, one per aperture axis.
-# Reference: ~/conda/32id-procedures-decarlof/procedures/nv200_trigger_step.py
+# Reference (the procedure used in production):
+# 32id-procedures/procedures/nv200_trigger_step_tomoscan.py
 IP_X = '10.54.102.8'   # piexo3.xray.aps.anl.gov
 IP_Y = '10.54.102.46'  # piexo4.xray.aps.anl.gov
 N_POSITIONS = 1024
-POS_MIN = 0.0
-POS_MAX = 100.0
+# softGlue delay lines, appended to FPGAPVPrefix: the X piezo TRG IN is on
+# FPGA out2 (GateDly-2 -> JenaX), the Y piezo on out3 (GateDly-3 -> JenaY).
+# Delay units are 10 MHz clock cycles = 100 ns, i.e. 10_000_000 per second.
+GATE_DELAY_X = 'GateDly-2_DLY'
+GATE_DELAY_Y = 'GateDly-3_DLY'
+DELAY_UNITS_PER_SECOND = 10_000_000
 class SampleXError(Exception):
     '''Exception raised when SampleX is not equal to SampleInX
     '''
@@ -372,18 +377,17 @@ class TomoScanCODED32ID(TomoScanPSO):
         # Opens the front-end shutter
         self.open_frontend_shutter()
 
-        # Set FPGA gate-delay lines to the exposure time. The delayed copy of
-        # the PSO pulse arrives at the D200 during detector readout so the
-        # piezo steps to the next position between exposures.
-        exposure_us = int(self.exposure_time * 1_000_000)
+        # Set the FPGA gate-delay lines to the exposure time. The delayed copy
+        # of the PSO pulse reaches the NV200D TRG IN as the exposure ends, so
+        # the piezo steps to the next position during detector readout.
+        delay_units = int(round(self.exposure_time * DELAY_UNITS_PER_SECOND))
         fpga_prefix = self.epics_pvs['FPGAPVPrefix'].get(as_string=True)
-        PV(fpga_prefix + 'GateDly-3_DLY').put(exposure_us, wait=True)
-        PV(fpga_prefix + 'GateDly-4_DLY').put(exposure_us, wait=True)
-        log.info('FPGA gate delays set to %d us (exposure %.6f s)', exposure_us, self.exposure_time)
+        PV(fpga_prefix + GATE_DELAY_X).put(delay_units, wait=True)
+        PV(fpga_prefix + GATE_DELAY_Y).put(delay_units, wait=True)
+        log.info('FPGA gate delays %s%s / %s set to %d x 100 ns (exposure %.6f s)',
+                 fpga_prefix, GATE_DELAY_X, GATE_DELAY_Y, delay_units, self.exposure_time)
 
-        # Fresh random positions each scan, then load + arm both piezos.
-        self.coded_positions_x = np.random.uniform(POS_MIN, POS_MAX, N_POSITIONS)
-        self.coded_positions_y = np.random.uniform(POS_MIN, POS_MAX, N_POSITIONS)
+        # Fresh random positions each scan, loaded and armed on both piezos.
         self._piezo_arm()
 
     def energy_change(self):
@@ -481,11 +485,13 @@ class TomoScanCODED32ID(TomoScanPSO):
         else:
             log.warning('Automatic data trasfer to data analysis computer is disabled.')
         
-        # Call the base class method
-        super().end_scan()
-
-        # Stop the piezo waveform generators and release the telnet connections.
-        self._piezo_disarm()
+        # Call the base class method. The piezos are released even if it
+        # raises: each NV200D accepts only one Telnet connection, so a leftover
+        # one would block the next scan's arm and the JenaNV200D IOC.
+        try:
+            super().end_scan()
+        finally:
+            self._piezo_disarm()
 
     def add_theta(self):
         """Add theta at the end of a scan.
@@ -563,17 +569,30 @@ class TomoScanCODED32ID(TomoScanPSO):
             traceback.print_exc(file=sys.stdout)
 
     def _piezo_arm(self):
-        """Sync entry point: program random positions into both piezos and arm them."""
+        """Sync entry point: program random positions into both piezos and arm them.
+
+        The positions are recorded (and later written to the HDF file) only
+        once both axes are armed. If arming fails the scan still runs, without
+        a moving aperture, and no positions are written for it.
+        """
+        # Release any connection left by a previous scan that did not finish
+        # cleanly; the NV200D accepts only one Telnet connection at a time.
+        self._piezo_disarm()
+        self.coded_positions_x = None
+        self.coded_positions_y = None
         try:
-            self._async_loop.run_until_complete(self._async_piezo_arm())
+            positions = self._async_loop.run_until_complete(self._async_piezo_arm())
+            self.coded_positions_x, self.coded_positions_y = positions
         except Exception:
-            log.error('Failed to arm coded-aperture piezos')
+            log.error('Failed to arm coded-aperture piezos; this scan runs without them')
             traceback.print_exc(file=sys.stdout)
+            self._piezo_disarm()
 
     async def _async_piezo_arm(self):
-        for ip, positions, dev_attr, wg_attr, label in [
-            (IP_X, self.coded_positions_x, '_dev_x', '_wg_x', 'X'),
-            (IP_Y, self.coded_positions_y, '_dev_y', '_wg_y', 'Y'),
+        positions = []
+        for ip, dev_attr, wg_attr, label in [
+            (IP_X, '_dev_x', '_wg_x', 'X'),
+            (IP_Y, '_dev_y', '_wg_y', 'Y'),
         ]:
             log.info('CODED aperture piezo %s: connecting to %s', label, ip)
             dev = NV200Device(transport=TelnetProtocol(host=ip))
@@ -581,9 +600,13 @@ class TomoScanCODED32ID(TomoScanPSO):
             setattr(self, dev_attr, dev)
 
             await dev.pid.set_mode(PidLoopMode.CLOSED_LOOP)
+            # Uniform random positions over the actuator's own closed-loop
+            # stroke (0-100 um for the 32-ID flexure), as the procedure does.
+            pos_min, pos_max = await dev.get_position_range()
+            axis_positions = np.random.uniform(pos_min, pos_max, N_POSITIONS)
             wg = WaveformGenerator(dev)
             await wg.set_waveform_buffer(
-                buffer=list(positions),
+                buffer=list(axis_positions),
                 unit=WaveformUnit.POSITION,
             )
             await wg.configure_waveform_loop(
@@ -594,10 +617,13 @@ class TomoScanCODED32ID(TomoScanPSO):
             await dev.set_trigger_function(TriggerInFunction.WAVEFORM_STEP)
             await wg.start(cycles=0, start_index=0)
             setattr(self, wg_attr, wg)
-            log.info('CODED aperture piezo %s: %d positions armed', label, N_POSITIONS)
+            positions.append(axis_positions)
+            log.info('CODED aperture piezo %s: %d positions in [%.3f, %.3f] um armed',
+                     label, N_POSITIONS, pos_min, pos_max)
+        return positions
 
     def _piezo_disarm(self):
-        """Sync entry point: stop, disable trigger, and disconnect both piezos."""
+        """Sync entry point: stop, restore serial control, and disconnect both piezos."""
         try:
             self._async_loop.run_until_complete(self._async_piezo_disarm())
         except Exception:
@@ -621,6 +647,17 @@ class TomoScanCODED32ID(TomoScanPSO):
                     await dev.set_trigger_function(TriggerInFunction.DISABLED)
                 except Exception as e:
                     log.warning('CODED piezo %s: set_trigger DISABLED failed: %s', label, e)
+                # Restore serial-driven closed-loop control. Without the serial
+                # move the setpoint source stays tied to the waveform buffer and
+                # the JenaNV200D IOC's set commands are silently ignored.
+                try:
+                    await dev.pid.set_mode(PidLoopMode.CLOSED_LOOP)
+                except Exception as e:
+                    log.warning('CODED piezo %s: set CLOSED_LOOP failed: %s', label, e)
+                try:
+                    await dev.move_to_position(0.0)
+                except Exception as e:
+                    log.warning('CODED piezo %s: move_to_position(0) failed: %s', label, e)
                 try:
                     await dev.close()
                 except Exception as e:

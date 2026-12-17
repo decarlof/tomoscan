@@ -27,5 +27,5 @@ file "$(TOP)/db/tomoScan_CODED.template"
 {
 pattern
 {P,          R,             FPGA }
-{32id:, TomoScanCODED:, 32idMZ1:SG:}
+{32id:, TomoScanCODED:, 32idMZ2:SG:}
 }

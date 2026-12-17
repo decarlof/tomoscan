@@ -1995,6 +1995,23 @@ Beamline CODED aperture (32-ID)
 
 These are the files that are specific to the TomoScanCODED32ID derived class used at APS beamline 32-ID for coded-aperture tomography with the NV200 piezo apertures. The Python class ``TomoScanCODED32ID`` in ``tomoscan/tomoscan_coded_32id.py`` inherits from ``TomoScanPSO`` (not ``TomoScanFPGAPSO``), but the station still exposes the softGlueZynq FPGA hardware prefix so the Python class can discover it.
 
+The class does inside tomoscan what the 32-ID procedure
+``nv200_trigger_step_tomoscan.py`` (in ``32id-procedures``) does as a
+separate process. In ``begin_scan()`` it sets the two softGlue delay lines
+``<FPGAPVPrefix>GateDly-2_DLY`` (X piezo, FPGA out2) and
+``<FPGAPVPrefix>GateDly-3_DLY`` (Y piezo, FPGA out3) to the exposure time,
+in 10 MHz clock cycles (100 ns per count). It then loads 1024 uniform
+random positions, spanning each actuator's closed-loop stroke, into the two
+NV200D controllers and arms them to step on every trigger. Each step
+therefore happens during the detector readout after its exposure. In
+``end_scan()`` it writes the position used for each captured projection to
+``/instrument/coded_aperture/x`` and ``/y`` in the HDF file, then restores
+serial closed-loop control so the ``JenaNV200D`` IOC can drive the piezos
+again. Each NV200D accepts one Telnet connection, so the ``JenaNV200D``
+IOC (and the procedure) must be stopped while this class runs a scan. If
+arming fails, the scan runs with a stationary aperture and no positions
+are written.
+
 tomoScan_CODED.template
 ~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -2012,7 +2029,7 @@ This is the database file for the TomoScanCODED32ID derived class
   * - $(P)$(R)FPGAPVPrefix
     - stringout
     - Contains the prefix for the softGlueZynq FPGA I/O module that drives the
-      coded-aperture control (e.g. ``32ida:softGlueZynq:``).
+      coded-aperture control (``32idMZ2:SG:`` at 32-ID).
 
 tomoScan_CODED_settings.req
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
