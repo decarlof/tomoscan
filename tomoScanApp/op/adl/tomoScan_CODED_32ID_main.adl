@@ -1542,7 +1542,7 @@ text {
 	object {
 		x=15
 		y=892
-		width=400
+		width=670
 		height=15
 	}
 	"basic attribute" {
@@ -1554,7 +1554,7 @@ text {
 	object {
 		x=15
 		y=910
-		width=400
+		width=670
 		height=15
 	}
 	"basic attribute" {
@@ -1620,9 +1620,9 @@ text {
 }
 text {
 	object {
-		x=424
-		y=890
-		width=160
+		x=225
+		y=865
+		width=115
 		height=20
 	}
 	"basic attribute" {
@@ -1633,9 +1633,9 @@ text {
 }
 "text update" {
 	object {
-		x=589
-		y=891
-		width=100
+		x=345
+		y=866
+		width=110
 		height=18
 	}
 	monitor {
@@ -1649,15 +1649,16 @@ text {
 }
 text {
 	object {
-		x=235
+		x=225
 		y=840
-		width=110
+		width=115
 		height=20
 	}
 	"basic attribute" {
 		clr=14
 	}
 	textix="Settle (ms)"
+	align="horiz. right"
 }
 "text entry" {
 	object {
