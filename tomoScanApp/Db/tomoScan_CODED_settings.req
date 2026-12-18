@@ -7,3 +7,10 @@
 # FPGA Prefix
 #############
 $(P)$(R)FPGAPVPrefix
+
+#######################
+# Coded aperture motion
+#######################
+$(P)$(R)CodedRangeX
+$(P)$(R)CodedRangeY
+$(P)$(R)CodedSettleTime

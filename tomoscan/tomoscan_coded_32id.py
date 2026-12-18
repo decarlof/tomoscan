@@ -41,6 +41,29 @@ N_POSITIONS = 1024
 GATE_DELAY_X = 'GateDly-2_DLY'
 GATE_DELAY_Y = 'GateDly-3_DLY'
 DELAY_UNITS_PER_SECOND = 10_000_000
+# softGlue up-counters on the delayed trigger lines (JenaX, JenaY): every
+# pulse the piezo receives. Used to check the frame -> buffer-slot mapping.
+COUNTER_X = 'UpCntr-3_COUNTS'
+COUNTER_Y = 'UpCntr-4_COUNTS'
+# Closed-loop position read-back agrees with the commanded slot to ~0.005 um;
+# random slots are ~0.1 um apart on average, so the check compares the
+# read-back with the PREDICTED slot rather than searching for the nearest.
+END_CHECK_TOLERANCE_UM = 0.05
+# Waveform playback, measured on hardware 2026-12-17: in WAVEFORM_STEP mode
+# the armed piezo settles at the LOOP START slot, whatever start_index is
+# (loop start 1 -> slot 1 in test_coded_095, loop start 2 -> slot 2 in
+# test_coded_096), then steps one slot per trigger. Loop start is therefore
+# 0, as in the production procedure, and slot 0 holds the centre of the
+# stroke. Projection k is exposed before its own trigger's delayed step, so
+# it sits at slot k mod N. The centre is reused once every N projections.
+LOOP_START = 0
+
+
+def slot_after_steps(steps):
+    """Buffer slot the piezo sits at after `steps` triggers since arming."""
+    steps = np.asarray(steps)
+    return LOOP_START + steps % (N_POSITIONS - LOOP_START)
+
 class SampleXError(Exception):
     '''Exception raised when SampleX is not equal to SampleInX
     '''
@@ -387,8 +410,42 @@ class TomoScanCODED32ID(TomoScanPSO):
         log.info('FPGA gate delays %s%s / %s set to %d x 100 ns (exposure %.6f s)',
                  fpga_prefix, GATE_DELAY_X, GATE_DELAY_Y, delay_units, self.exposure_time)
 
+        frame_time = self.compute_frame_time()
+        log.info('CODED aperture: frame time %.4f s, exposure %.4f s; piezo step window %.1f ms '
+                 '(CodedSettleTime %.1f ms)', frame_time, self.exposure_time,
+                 (frame_time - self.exposure_time) * 1000.0, self._settle_time() * 1000.0)
+
         # Fresh random positions each scan, loaded and armed on both piezos.
         self._piezo_arm()
+
+    def _settle_time(self):
+        """CodedSettleTime PV in seconds (0 if unavailable or negative)."""
+        pv = self.epics_pvs.get('CodedSettleTime')
+        value = pv.get(timeout=2) if pv is not None else None
+        if value is None or not np.isfinite(value):
+            return 0.0
+        return max(float(value), 0.0) / 1000.0
+
+    def compute_frame_time(self):
+        """Camera frame time, lengthened so the piezo has CodedSettleTime to move.
+
+        The softGlue delay starts each piezo step when the exposure ends, so the
+        step has (frame_time - exposure) before the next exposure starts. The base
+        class gives exposure x readout_margin (1.2 for the Oryx 310S9M), i.e. only
+        20 ms at 0.1 s exposure. Here the frame time is at least exposure +
+        CodedSettleTime; the base value is kept when it is longer.
+        """
+        frame_time = super().compute_frame_time()
+        exposure = self.epics_pvs['CamAcquireTimeRBV'].value
+        if not frame_time or not exposure:
+            return frame_time
+        min_frame_time = exposure + self._settle_time()
+        if min_frame_time > frame_time:
+            frame_time = min_frame_time
+            # Keep the base class's effective margin consistent (used for the
+            # PSO start offset when the overall sense is negative).
+            self.readout_margin = frame_time / exposure
+        return frame_time
 
     def energy_change(self):
         """Change energy trhough TXMOptics"""
@@ -514,7 +571,7 @@ class TomoScanCODED32ID(TomoScanPSO):
 
                         # create theta dataset in hdf5 file
                         if len(proj_ids) > 0:
-                            theta_ds = f.create_dataset('/exchange/theta', (len(proj_ids),))
+                            theta_ds = f.create_dataset('/exchange/theta', (len(proj_ids),), dtype='f4')
                             theta_ds[:] = self.theta[proj_ids - proj_ids[0]]
 
                         # warnings that data is missing
@@ -559,11 +616,24 @@ class TomoScanCODED32ID(TomoScanPSO):
                 hdf_location = f['/defaults/HDF5FrameLocation']
                 proj_ids = unique_ids[hdf_location[:] == b'/exchange/data']
                 if len(proj_ids) > 0:
-                    idx = (proj_ids - proj_ids[0]) % N_POSITIONS
-                    x_ds = f.create_dataset('/instrument/coded_aperture/x', (len(proj_ids),))
+                    # Projection k was exposed at the slot reached after k
+                    # steps from arming (see LOOP_START / slot_after_steps).
+                    k = proj_ids - proj_ids[0]
+                    idx = slot_after_steps(k)
+                    x_ds = f.create_dataset('/instrument/coded_aperture/x', (len(proj_ids),), dtype='f4')
                     x_ds[:] = self.coded_positions_x[idx]
-                    y_ds = f.create_dataset('/instrument/coded_aperture/y', (len(proj_ids),))
+                    y_ds = f.create_dataset('/instrument/coded_aperture/y', (len(proj_ids),), dtype='f4')
                     y_ds[:] = self.coded_positions_y[idx]
+                # Full programmed buffers, for provenance and re-checks.
+                f.create_dataset('/instrument/coded_aperture/buffer_x',
+                                 data=np.asarray(self.coded_positions_x, dtype='f4'))
+                f.create_dataset('/instrument/coded_aperture/buffer_y',
+                                 data=np.asarray(self.coded_positions_y, dtype='f4'))
+                # Window widths actually used (after clipping), in um.
+                grp = f['/instrument/coded_aperture']
+                for axis, width in zip(('x', 'y'), getattr(self, 'coded_ranges', (None, None))):
+                    if width is not None:
+                        grp.attrs['range_' + axis + '_um'] = width
         except Exception:
             log.error('Add coded aperture positions: Failed accessing: %s', full_file_name)
             traceback.print_exc(file=sys.stdout)
@@ -580,30 +650,55 @@ class TomoScanCODED32ID(TomoScanPSO):
         self._piezo_disarm()
         self.coded_positions_x = None
         self.coded_positions_y = None
+        self._counts_at_arm = None
         try:
-            positions = self._async_loop.run_until_complete(self._async_piezo_arm())
+            ranges = (self._read_range('CodedRangeX'), self._read_range('CodedRangeY'))
+            self.coded_ranges = (None, None)
+            positions, widths = self._async_loop.run_until_complete(self._async_piezo_arm(ranges))
             self.coded_positions_x, self.coded_positions_y = positions
+            self.coded_ranges = tuple(widths)
+            self._counts_at_arm = self._read_trigger_counts()
         except Exception:
             log.error('Failed to arm coded-aperture piezos; this scan runs without them')
             traceback.print_exc(file=sys.stdout)
             self._piezo_disarm()
 
-    async def _async_piezo_arm(self):
+    def _read_range(self, key):
+        """Random-window width (um) from the CodedRangeX/Y PV, or None for the full stroke."""
+        pv = self.epics_pvs.get(key)
+        value = pv.get(timeout=2) if pv is not None else None
+        if value is None or not np.isfinite(value):
+            log.warning('CODED aperture: %s unavailable; using the full piezo stroke', key)
+            return None
+        return float(value)
+
+    async def _async_piezo_arm(self, ranges=(None, None)):
         positions = []
-        for ip, dev_attr, wg_attr, label in [
+        widths = []
+        for (ip, dev_attr, wg_attr, label), width in zip([
             (IP_X, '_dev_x', '_wg_x', 'X'),
             (IP_Y, '_dev_y', '_wg_y', 'Y'),
-        ]:
+        ], ranges):
             log.info('CODED aperture piezo %s: connecting to %s', label, ip)
             dev = NV200Device(transport=TelnetProtocol(host=ip))
             await dev.connect(auto_adjust_comm_params=True)
             setattr(self, dev_attr, dev)
 
             await dev.pid.set_mode(PidLoopMode.CLOSED_LOOP)
-            # Uniform random positions over the actuator's own closed-loop
-            # stroke (0-100 um for the 32-ID flexure), as the procedure does.
+            # Slot 0 (= LOOP_START, where the armed piezo settles) holds the
+            # middle of the actuator's closed-loop stroke (50 um of 0-100 um),
+            # so the aperture is centred for the dark and flat fields taken
+            # before the projections and for the first projection. Slots
+            # 1..N-1 are uniform random in a window of the requested width
+            # (CodedRangeX/Y PV) centred on that middle, clipped to the stroke.
             pos_min, pos_max = await dev.get_position_range()
-            axis_positions = np.random.uniform(pos_min, pos_max, N_POSITIONS)
+            pos_mid = (pos_min + pos_max) / 2.0
+            stroke = pos_max - pos_min
+            width = stroke if width is None else min(max(width, 0.0), stroke)
+            win_lo, win_hi = pos_mid - width / 2.0, pos_mid + width / 2.0
+            axis_positions = np.empty(N_POSITIONS)
+            axis_positions[0] = pos_mid
+            axis_positions[1:] = np.random.uniform(win_lo, win_hi, N_POSITIONS - 1)
             wg = WaveformGenerator(dev)
             await wg.set_waveform_buffer(
                 buffer=list(axis_positions),
@@ -611,19 +706,52 @@ class TomoScanCODED32ID(TomoScanPSO):
             )
             await wg.configure_waveform_loop(
                 start_index=0,
-                loop_start_index=0,
+                loop_start_index=LOOP_START,
                 loop_end_index=N_POSITIONS - 1,
             )
             await dev.set_trigger_function(TriggerInFunction.WAVEFORM_STEP)
             await wg.start(cycles=0, start_index=0)
             setattr(self, wg_attr, wg)
             positions.append(axis_positions)
-            log.info('CODED aperture piezo %s: %d positions in [%.3f, %.3f] um armed',
-                     label, N_POSITIONS, pos_min, pos_max)
-        return positions
+            widths.append(width)
+            try:
+                current = await dev.get_current_position()
+                await asyncio.sleep(0.5)
+                settled = await dev.get_current_position()
+            except Exception:
+                current = settled = float('nan')
+            log.info('CODED aperture piezo %s: start %.3f um, then %d random positions '
+                     'in [%.3f, %.3f] um (range %.3f um) armed; now at %.3f um, '
+                     'after 0.5 s %.3f um',
+                     label, pos_mid, N_POSITIONS - 1, win_lo, win_hi, width,
+                     current, settled)
+        return positions, widths
+
+    @staticmethod
+    def _nearest_buffer_index(positions, value):
+        """Index of the buffer entry closest to value, and its distance (um)."""
+        i = int(np.argmin(np.abs(positions - value)))
+        return i, abs(positions[i] - value)
+
+    def _read_trigger_counts(self):
+        """(X, Y) softGlue counts of pulses sent to the piezos, or None."""
+        try:
+            fpga_prefix = self.epics_pvs['FPGAPVPrefix'].get(as_string=True)
+            counts = (PV(fpga_prefix + COUNTER_X).get(timeout=2),
+                      PV(fpga_prefix + COUNTER_Y).get(timeout=2))
+            return None if None in counts else tuple(int(c) for c in counts)
+        except Exception:
+            return None
 
     def _piezo_disarm(self):
         """Sync entry point: stop, restore serial control, and disconnect both piezos."""
+        # Pulses each piezo received since arming, for the end-of-scan check.
+        self._steps_since_arm = (None, None)
+        counts_at_arm = getattr(self, '_counts_at_arm', None)
+        if counts_at_arm is not None and self._dev_x is not None:
+            now = self._read_trigger_counts()
+            if now is not None:
+                self._steps_since_arm = (now[0] - counts_at_arm[0], now[1] - counts_at_arm[1])
         try:
             self._async_loop.run_until_complete(self._async_piezo_disarm())
         except Exception:
@@ -631,12 +759,41 @@ class TomoScanCODED32ID(TomoScanPSO):
             traceback.print_exc(file=sys.stdout)
 
     async def _async_piezo_disarm(self):
-        for dev_attr, wg_attr, label in [
-            ('_dev_x', '_wg_x', 'X'),
-            ('_dev_y', '_wg_y', 'Y'),
-        ]:
+        steps_since_arm = getattr(self, '_steps_since_arm', (None, None))
+        for (dev_attr, wg_attr, label, axis_positions), steps in zip([
+            ('_dev_x', '_wg_x', 'X', self.coded_positions_x),
+            ('_dev_y', '_wg_y', 'Y', self.coded_positions_y),
+        ], steps_since_arm):
             dev = getattr(self, dev_attr)
             wg = getattr(self, wg_attr)
+            # Check of the frame -> slot mapping written to the HDF file: the
+            # slot the piezo stopped at must be slot_after_steps(pulses
+            # counted by softGlue since arming). A mismatch means the
+            # positions in the HDF file are shifted.
+            if dev is not None and wg is not None and axis_positions is not None:
+                try:
+                    end_pos = await dev.get_current_position()
+                    i, dist = self._nearest_buffer_index(axis_positions, end_pos)
+                    if steps is None:
+                        log.warning('CODED aperture piezo %s: stopped at %.3f um = slot %d; '
+                                    'trigger counter unavailable, mapping NOT checked',
+                                    label, end_pos, i)
+                    else:
+                        expected = int(slot_after_steps(steps))
+                        off = abs(axis_positions[expected] - end_pos)
+                        if off <= END_CHECK_TOLERANCE_UM:
+                            log.info('CODED aperture piezo %s: stopped at %.3f um = slot %d '
+                                     '(%.3f um) after %d triggers, as expected; HDF positions OK',
+                                     label, end_pos, expected, axis_positions[expected], steps)
+                        else:
+                            log.error('CODED aperture piezo %s: stopped at %.3f um but %d '
+                                      'triggers predict slot %d (%.3f um, off by %.3f um; '
+                                      'nearest slot %d); the HDF coded aperture positions '
+                                      'are WRONG for this scan',
+                                      label, end_pos, steps, expected,
+                                      axis_positions[expected], off, i)
+                except Exception as e:
+                    log.warning('CODED piezo %s: end position read failed: %s', label, e)
             if wg is not None:
                 try:
                     await wg.stop()

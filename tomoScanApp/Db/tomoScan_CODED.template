@@ -10,3 +10,51 @@ record(stringout, "$(P)$(R)FPGAPVPrefix")
 {
    field(VAL,  "$(FPGA)")
 }
+
+#######################
+# Coded aperture motion
+#######################
+# Full width (um) of the random-position window on each piezo axis. The
+# window is centred on the middle of the actuator's closed-loop stroke
+# (50 um for the 0-100 um flexure), which is also where the aperture sits
+# for the dark/flat fields and the first projection. 100 = full stroke,
+# 0 = stationary aperture at the centre. Read by the server at each scan.
+
+record(ao, "$(P)$(R)CodedRangeX")
+{
+   field(VAL,  "100")
+   field(EGU,  "um")
+   field(PREC, "1")
+   field(DRVL, "0")
+   field(DRVH, "100")
+   field(LOPR, "0")
+   field(HOPR, "100")
+}
+
+record(ao, "$(P)$(R)CodedRangeY")
+{
+   field(VAL,  "100")
+   field(EGU,  "um")
+   field(PREC, "1")
+   field(DRVL, "0")
+   field(DRVH, "100")
+   field(LOPR, "0")
+   field(HOPR, "100")
+}
+
+# Minimum time (ms) between the end of one exposure and the start of the next,
+# reserved for the piezo step to complete and settle. The coded server makes
+# the frame time at least ExposureTime + CodedSettleTime (the camera's own
+# readout rule still applies when it is longer), which slows the rotation for
+# short exposures only.
+
+record(ao, "$(P)$(R)CodedSettleTime")
+{
+   field(VAL,  "50")
+   field(EGU,  "ms")
+   field(PREC, "1")
+   field(DRVL, "0")
+   field(DRVH, "2000")
+   field(LOPR, "0")
+   field(HOPR, "2000")
+}

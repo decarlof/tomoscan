@@ -2000,12 +2000,24 @@ The class does inside tomoscan what the 32-ID procedure
 separate process. In ``begin_scan()`` it sets the two softGlue delay lines
 ``<FPGAPVPrefix>GateDly-2_DLY`` (X piezo, FPGA out2) and
 ``<FPGAPVPrefix>GateDly-3_DLY`` (Y piezo, FPGA out3) to the exposure time,
-in 10 MHz clock cycles (100 ns per count). It then loads 1024 uniform
-random positions, spanning each actuator's closed-loop stroke, into the two
-NV200D controllers and arms them to step on every trigger. Each step
-therefore happens during the detector readout after its exposure. In
+in 10 MHz clock cycles (100 ns per count). It then loads 1024 positions
+into each of the two NV200D controllers and arms them to step on every
+trigger. Once armed, the NV200D settles at the waveform's loop-start slot,
+whatever the start index (measured 2026-12-17), so the loop starts at slot
+0, which holds the middle of the actuator's closed-loop stroke (50 µm of
+0-100 µm): the aperture sits centred for the dark and flat fields taken
+before the projections and for the first projection. Slots 1-1023 are
+uniform random over the stroke. Projection k is exposed at slot k mod 1024,
+so scans longer than 1024 projections reuse the sequence, centre included.
+Each step happens during the detector
+readout after its exposure. At the end of the scan the class compares the
+slot the piezo stopped at with the one predicted from the softGlue trigger
+counters (``UpCntr-3``/``UpCntr-4``) and logs an error if they disagree,
+because the positions in the HDF file would then be shifted. In
 ``end_scan()`` it writes the position used for each captured projection to
-``/instrument/coded_aperture/x`` and ``/y`` in the HDF file, then restores
+``/instrument/coded_aperture/x`` and ``/y`` in the HDF file, and the full
+programmed 1024-slot buffers to ``/instrument/coded_aperture/buffer_x`` and
+``/buffer_y``, then restores
 serial closed-loop control so the ``JenaNV200D`` IOC can drive the piezos
 again. Each NV200D accepts one Telnet connection, so the ``JenaNV200D``
 IOC (and the procedure) must be stopped while this class runs a scan. If
@@ -2030,6 +2042,34 @@ This is the database file for the TomoScanCODED32ID derived class
     - stringout
     - Contains the prefix for the softGlueZynq FPGA I/O module that drives the
       coded-aperture control (``32idMZ2:SG:`` at 32-ID).
+  * - $(P)$(R)CodedRangeX
+    - ao
+    - Full width (µm) of the window the X piezo's random positions are drawn
+      from, centred on the middle of its closed-loop stroke (50 µm of
+      0-100 µm). 100 uses the full stroke, 0 keeps the aperture fixed at the
+      centre; values outside 0-100 are clipped. Read when the piezos are
+      armed at the start of each scan, and saved as the ``range_x_um``
+      attribute of ``/instrument/coded_aperture`` in the HDF file.
+  * - $(P)$(R)CodedRangeY
+    - ao
+    - Same as CodedRangeX, for the Y piezo (``range_y_um`` attribute).
+  * - $(P)$(R)CodedSettleTime
+    - ao
+    - Minimum time (ms) between the end of one exposure and the start of the
+      next, for the piezo step to complete and settle. The softGlue delay
+      starts each step when the exposure ends, so the step has
+      (frame time - exposure). The base class sets the frame time to
+      exposure x 1.2 for the Oryx 310S9M, only 20 ms at 0.1 s exposure; the
+      CODED class makes it at least exposure + CodedSettleTime (default
+      50 ms), which slows the rotation for short exposures only. The
+      resulting step window is logged at the start of each scan.
+
+The CODED IOC uses its own main screen, ``tomoScan_CODED_32ID_main.adl``
+(opened by ``iocBoot/iocTomoScanCODED_32ID/start_medm``). It is
+``tomoScan_32ID_main.adl`` plus a Coded Aperture section with the two range
+fields, the settle time, the softGlue pulse counters for the X and Y piezo triggers
+(``UpCntr-3``/``UpCntr-4``) and the FPGA prefix, and with the PSO and
+interlaced pulse counters pointed at the 32idMZ2 board.
 
 tomoScan_CODED_settings.req
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
